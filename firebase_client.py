@@ -488,9 +488,10 @@ MACHINE_ADDS_WINDOW_S = 30 * 86400
 
 def add_machine(uid: str, id_token: str, machine_id: str, label: str = "") -> bool:
     """
-    Ajoute machine_id dans /licenses/{uid}/machines si count < 2.
+    Ajoute machine_id dans /licenses/{uid}/machines si count < max_machines
+    (champ du document, 2 par défaut ; 8 pour une licence école, par ex.).
     - Si la machine est déjà présente : retourne True (rien à faire).
-    - Si count >= 2 : lève Exception("2 appareils max atteint").
+    - Si la limite est atteinte : lève Exception(tr("fbc3_044", n=limite)).
     - Sinon : ajoute et retourne True.
     """
     doc = get_license_doc(uid, id_token)
@@ -504,11 +505,15 @@ def add_machine(uid: str, id_token: str, machine_id: str, label: str = "") -> bo
         if isinstance(m, dict) and m.get("id") == machine_id:
             return True
 
-    # Limite atteinte ?
-    if len(machines) >= 2:
-        raise Exception(
-            tr("fbc3_044")
-        )
+    # Limite atteinte ? Celle du COMPTE (max_machines), comme la règle
+    # Firestore et la fenêtre « Mon compte » : un 2 en dur ici bloquait les
+    # licences multi-postes au 3e ordinateur (école Lindthout, 8 postes).
+    try:
+        max_machines = int(doc.get("max_machines", 2) or 2)
+    except (TypeError, ValueError):
+        max_machines = 2
+    if len(machines) >= max_machines:
+        raise Exception(tr("fbc3_044", n=max_machines))
 
     # Changements d'ordinateur limités (règle Firestore identique, c'est elle
     # qui fait foi). Sans ça, un compte pouvait faire tourner ses 2 places :

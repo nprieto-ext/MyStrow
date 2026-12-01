@@ -105,17 +105,31 @@ def message_refus(refus: str) -> str:
     return tr(_CLES_REFUS.get(refus, "up_refus_reseau"))
 
 
-# Pass événement (500 téléphones / 24 h, 72 €) : état renvoyé par up_ticket,
-# {"etat": "actif"|"dispo"|"", "fin": ts}. Lien de paiement Stripe à renseigner.
+# Pass événement (24 h) : état renvoyé par up_ticket,
+# {"etat": "actif"|"dispo"|"", "fin": ts, "cap": 500|1000}.
+# 01/12/2026 : 500 tél. 99 € TTC, 1000 tél. 299 € TTC (Payment Links Stripe).
 PASS_ETAT: dict = {}
 PASS_CAP = 500
-URL_PASS = "https://buy.stripe.com/fZubIT48Jf7G48M7wM08g0g"   # Payment Link Stripe du pass (27/11/2026)
+PASS_OFFRES = (   # (téléphones, prix affiché, Payment Link)
+    (500, "99 €", "https://buy.stripe.com/bJefZ90WxgbKeNq04k08g0h"),
+    (1000, "299 €", "https://buy.stripe.com/bJe28j9t34t27kY18o08g0i"),
+)
+PASS_MAX = PASS_OFFRES[-1][0]
+URL_PASS = PASS_OFFRES[0][2]
 URL_PASS_SHOP = "https://mystrow.fr/shop#pass-light"
 
 
-def url_achat_pass() -> str:
-    """Lien d'achat du pass, rattaché au compte connecté (client_reference_id = uid)."""
-    if not URL_PASS:
+def pass_cap() -> int:
+    """Plafond du pass acheté (prêt ou actif), sinon 0."""
+    if PASS_ETAT.get("etat") not in ("dispo", "actif"):
+        return 0
+    return int(PASS_ETAT.get("cap") or PASS_CAP)
+
+
+def url_achat_pass(n: int = PASS_CAP) -> str:
+    """Lien d'achat du pass de n téléphones, rattaché au compte connecté (client_reference_id = uid)."""
+    lien = next((u for c, _, u in PASS_OFFRES if c == n), URL_PASS)
+    if not lien:
         return URL_PASS_SHOP
     try:
         import license_manager as lm
@@ -127,7 +141,7 @@ def url_achat_pass() -> str:
         params["client_reference_id"] = compte["uid"]
     if compte.get("email"):
         params["prefilled_email"] = compte["email"]
-    return URL_PASS + ("?" + urllib.parse.urlencode(params) if params else "")
+    return lien + ("?" + urllib.parse.urlencode(params) if params else "")
 
 
 def obtenir_ticket(demarrage: bool = False) -> tuple[str, int, str]:
@@ -256,6 +270,7 @@ class CrowdLink(QObject):
         self.sid = ""
         self._ctok = ""        # jeton pour reprendre la session après une coupure
         self.cap = CAP_ESSAI
+        self.qr_auto = True      # QR plein écran à la session prête (sauf fenêtre Light ouverte)
         self.refus = ""        # "" = inconnu ou OK ; sinon REFUS_COMPTE / LICENCE / RESEAU
         self._gen = 0          # n° de la session en cours (signaux des anciennes ignorés)
         self.refuse.connect(self._sur_refus)
@@ -374,7 +389,10 @@ class CrowdLink(QObject):
     def _sur_session(self, sid: str):
         self._journal(tr("up_session_prete", cap=self.cap, url=self.url_public())
                       + self._liens_journal(), "success")
-        self.ouvrir_qr()
+        # Fenêtre MyStrow Light ouverte : elle montre déjà le QR et le compteur,
+        # on ne la recouvre pas (le QR en grand reste à un clic).
+        if self.qr_auto:
+            self.ouvrir_qr()
 
     def _sur_compte(self, n: int, cap: int):
         # Pas une ligne par téléphone : le premier, puis chaque dizaine, puis « complet ».
@@ -723,15 +741,28 @@ class CrowdDialog(QDialog):
         pal.setContentsMargins(16, 12, 16, 12)
         pal.setSpacing(6)
         pal.addWidget(self._rubrique(tr("up_rub_pass"), "#ffd600"))
-        self.info_pass = QLabel(tr("up_pass_pitch", n=PASS_CAP))
+        self.info_pass = QLabel(tr("up_pass_pitch", n=PASS_MAX))
         self.info_pass.setObjectName("petit")
         self.info_pass.setWordWrap(True)
         pal.addWidget(self.info_pass)
-        self.btn_pass = QPushButton(tr("up_btn_pass"))
-        self.btn_pass.setObjectName("pass")
-        self.btn_pass.setToolTip(tr("up_btn_pass_tip"))
-        self.btn_pass.clicked.connect(self._acheter_pass)
-        pal.addWidget(self.btn_pass)
+        # Deux offres côte à côte : 500 et 1000 téléphones.
+        self.btns_pass = QWidget()
+        bp = QHBoxLayout(self.btns_pass)
+        bp.setContentsMargins(0, 0, 0, 0)
+        bp.setSpacing(8)
+        for n, prix, _ in PASS_OFFRES:
+            b = QPushButton(tr("up_btn_pass", n=n, prix=prix))
+            b.setObjectName("pass")
+            b.setToolTip(tr("up_btn_pass_tip"))
+            b.setProperty("n_pass", n)
+            b.clicked.connect(self._acheter_pass)
+            bp.addWidget(b)
+        pal.addWidget(self.btns_pass)
+        self.pass_plus = QLabel(tr("up_pass_plus", n=PASS_MAX))
+        self.pass_plus.setObjectName("petit")
+        self.pass_plus.setTextFormat(Qt.RichText)
+        self.pass_plus.setOpenExternalLinks(True)
+        pal.addWidget(self.pass_plus)
         droite.addWidget(cpass)
         droite.addStretch(1)
         corps.addLayout(droite, 1)
@@ -754,6 +785,7 @@ class CrowdDialog(QDialog):
         # Méthodes liées (pas de lambda) : Qt les déconnecte tout seul quand le
         # dialogue est détruit. Une lambda resterait branchée sur des QLabel
         # détruits et lèverait une erreur au téléphone suivant.
+        link.qr_auto = False
         link.session_prete.connect(self._maj)
         link.qr_connu.connect(self._maj)
         link.compte.connect(self._compte)
@@ -771,6 +803,7 @@ class CrowdDialog(QDialog):
         return lb
 
     def _compte(self, n, cap):
+        self._n = n
         self.nb.setText(tr("up_telephones", n=n, cap=cap))
         self.jauge.setValue(int(100 * n / cap) if cap else 0)
 
@@ -828,17 +861,22 @@ class CrowdDialog(QDialog):
             self.qr.setText("QR")
             self.url.setText("")
         if not actif:
-            self.nb.setText(tr("up_telephones", n=0, cap=CAP_LICENCE))
+            # Pass acheté : on affiche déjà son plafond (0 / 500, 0 / 1000).
+            self._n = 0
+            self.nb.setText(tr("up_telephones", n=0, cap=pass_cap() or CAP_LICENCE))
             self.jauge.setValue(0)
+        elif self.link.sid:
+            # Session prête : le vrai plafond est celui du ticket (50, 500, 1000).
+            self.nb.setText(tr("up_telephones", n=getattr(self, "_n", 0), cap=self.link.cap))
         etat_pass = PASS_ETAT.get("etat", "")
         if etat_pass == "actif":
             fin = time.strftime("%d/%m %H:%M", time.localtime(float(PASS_ETAT.get("fin") or 0)))
-            self.info_pass.setText(tr("up_pass_actif", n=PASS_CAP, fin=fin))
+            self.info_pass.setText(tr("up_pass_actif", n=pass_cap(), fin=fin))
         elif etat_pass == "dispo":
-            self.info_pass.setText(tr("up_pass_dispo", n=PASS_CAP))
+            self.info_pass.setText(tr("up_pass_dispo", n=pass_cap()))
         else:
-            self.info_pass.setText(tr("up_pass_pitch", n=PASS_CAP))
-        self.btn_pass.setVisible(etat_pass == "")
+            self.info_pass.setText(tr("up_pass_pitch", n=PASS_MAX))
+        self.btns_pass.setVisible(etat_pass == "")
         if refus in _CLES_REFUS:
             self.info_qr.setText("⚠ " + message_refus(refus))
             self.info_qr.setStyleSheet("color:#ff6b6b")
@@ -869,18 +907,24 @@ class CrowdDialog(QDialog):
             return
         self.link.refus = ""     # revérifié par le serveur au démarrage
         self.link.start()
-        # « Démarrer » = c'est parti : on ferme. La suite s'affiche dans le
-        # journal, et le QR s'ouvre tout seul dès que la session est prête.
-        self.accept()
+        # 01/12/2026 : la fenêtre RESTE ouverte (demande utilisateur) : on voit
+        # la session démarrer et le compteur « Public » monter. Le QR plein
+        # écran ne s'ouvre plus tout seul tant qu'elle est là (bouton « QR en grand »).
+        self._maj()
 
     def _qr_grand(self):
         self.accept()
         self.link.ouvrir_qr()
 
     def _acheter_pass(self):
-        """Paiement Stripe du pass événement, rattaché au compte connecté."""
+        """Paiement Stripe du pass événement (500 ou 1000), rattaché au compte connecté."""
         import webbrowser
-        webbrowser.open(url_achat_pass())
+        n = int(self.sender().property("n_pass") or PASS_CAP) if self.sender() else PASS_CAP
+        webbrowser.open(url_achat_pass(n))
+
+    def done(self, r):
+        self.link.qr_auto = True     # fenêtre fermée : le QR plein écran reprend la main
+        super().done(r)
 
     def _ouvrir_compte(self):
         w = self.link.window

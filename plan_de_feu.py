@@ -8616,8 +8616,15 @@ class PlanDeFeu(QFrame):
                 # au hasard, donc déclencherait des programmes non voulus.
                 _slots = list((getattr(proj, 'preset_slots', None) or {}).get(_pt, []))
 
+                # Blocs en GRILLE (8 par ligne) et non plus sur une seule ligne :
+                # une lyre à 83 motifs (Phocea PRO Wash 19x40W) élargissait le
+                # menu au-delà de l'écran. Au-delà de 4 lignes, la grille défile.
+                _PST_COLS, _PST_ROWS_VIS = 8, 4
                 _pst_w = QWidget(); _pst_h = QHBoxLayout(_pst_w)
                 _pst_h.setContentsMargins(10, 0, 10, 6); _pst_h.setSpacing(3)
+                _pst_grid_w = QWidget(); _pst_grid = QGridLayout(_pst_grid_w)
+                _pst_grid.setContentsMargins(0, 0, 0, 0); _pst_grid.setSpacing(3)
+                _pst_grid_w.setStyleSheet("background:transparent;")
 
                 # Un bloc POSE le curseur ; le curseur écrit le projecteur,
                 # rafraîchit sa valeur affichée et rallume le bon bouton. Un
@@ -8656,8 +8663,21 @@ class PlanDeFeu(QFrame):
                     _btn.setProperty("pst_val", _dv)
                     _btn.setStyleSheet(_SS_PST_ON if _dv == _pst_act else _SS_PST_OFF)
                     _btn.clicked.connect(lambda chk, v=_dv, f=_set_pst: f(v))
-                    _pst_h.addWidget(_btn)
-                _pst_h.addStretch()
+                    _pst_grid.addWidget(_btn, *divmod(_pst_grid.count(), _PST_COLS))
+                _pst_nrows = -(-len(_slots) // _PST_COLS)
+                if _pst_nrows > _PST_ROWS_VIS:
+                    _pst_scroll = QScrollArea()
+                    _pst_scroll.setWidget(_pst_grid_w)
+                    _pst_scroll.setWidgetResizable(True)
+                    _pst_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                    _pst_scroll.setFixedHeight(_PST_ROWS_VIS * 25 - 3)
+                    _pst_scroll.setStyleSheet(
+                        "QScrollArea{background:transparent;border:none;}")
+                    _pst_h.addWidget(_pst_scroll, 1)
+                elif _slots:
+                    _pst_h.addWidget(_pst_grid_w, 1)
+                else:
+                    _pst_h.addStretch()
 
                 _edit_pst = QPushButton(tr("pdf2_edit"))
                 _edit_pst.setFixedHeight(22)
@@ -8683,7 +8703,7 @@ class PlanDeFeu(QFrame):
                         self.refresh()
 
                 _edit_pst.clicked.connect(_open_pst_editor)
-                _pst_h.addWidget(_edit_pst)
+                _pst_h.addWidget(_edit_pst, 0, Qt.AlignTop)
                 _wa(_pst_w)
 
         # ── Canaux avancés (Reset, Mode, Speed, Focus…) ──────────────────

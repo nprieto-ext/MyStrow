@@ -719,7 +719,8 @@ def _verify_firebase_account(machine_id: str, account: dict) -> LicenseResult:
 
         # Messages de firebase_client, traduits par tr() : on compare aux deux.
         _bloquants = ("2 appareils", "désactivé", "Session expirée",
-                      tr("fbc3_044"), tr("fbc3_039"), tr("fbc3_041"),
+                      # 2e ligne de fbc3_044 : la 1re contient le nombre de postes
+                      tr("fbc3_044").splitlines()[-1], tr("fbc3_039"), tr("fbc3_041"),
                       tr("lic_too_many_swaps", date="")[:40])
         if any(s in err_msg for s in _bloquants):
             return _result_invalid(err_msg)

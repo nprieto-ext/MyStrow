@@ -359,6 +359,7 @@ def _get_plan_price_ttc(plan_type: str) -> float:
         "pack_vie": _stripe_price_pack_vie,
         "boitier":  lambda: _cfg("STRIPE_PRICE_BOITIER"),
         "pass_light": lambda: _cfg("STRIPE_PRICE_PASS_LIGHT", _PRICE_PASS_LIGHT),
+        "pass_light_1000": lambda: _cfg("STRIPE_PRICE_PASS_LIGHT_1000", _PRICE_PASS_LIGHT_1000),
     }
     fn = _map.get(plan_type)
     if not fn:
@@ -383,6 +384,7 @@ def _plan_label(plan_type: str, lang: str = "fr") -> str:
             "pack_vie": "Pack MyStrow - Interface USB-DMX + licence à vie",
             "boitier":  "Interface USB-DMX MyStrow (sans licence)",
             "pass_light": "Pass événement MyStrow Light - 500 téléphones pendant 24 h",
+            "pass_light_1000": "Pass événement MyStrow Light - 1000 téléphones pendant 24 h",
         },
         "en": {
             "monthly":  "MyStrow License - Monthly",
@@ -393,6 +395,7 @@ def _plan_label(plan_type: str, lang: str = "fr") -> str:
             "pack_vie": "MyStrow Pack - USB-DMX interface + lifetime license",
             "boitier":  "MyStrow USB-DMX interface (no license)",
             "pass_light": "MyStrow Light event pass - 500 phones for 24 h",
+            "pass_light_1000": "MyStrow Light event pass - 1000 phones for 24 h",
         },
     }
     table   = labels.get(lang, labels["fr"])
@@ -1460,8 +1463,11 @@ def _send_email_brevo_api(to: str, subject: str, html: str,
 
 
 def _send_email(to: str, subject: str, content: str,
-                lang: str = "fr", raise_on_error: bool = False, bcc: str = "") -> None:
-    html = _EMAIL_BASE.format(
+                lang: str = "fr", raise_on_error: bool = False, bcc: str = "",
+                full_html: bool = False) -> None:
+    # `full_html` : `content` est déjà une page complète (mail à sa propre mise
+    # en page, ex. relance boîtier) - on ne l'enveloppe pas dans _EMAIL_BASE.
+    html = content if full_html else _EMAIL_BASE.format(
         lang=lang,
         content=content,
         footer=_EMAIL_FOOTER.get(lang, _EMAIL_FOOTER["fr"]),
@@ -1804,22 +1810,39 @@ def _stock_fanny_bouger(db, **deltas) -> None:
 
 
 # ── Pass événement MyStrow Light (27/11/2026) ────────────────────────────────
-# 72 € TTC, paiement unique : jusqu'à 500 téléphones pendant 24 h, à partir du
+# 500 tél. à 99 € TTC ou 1000 tél. à 299 € TTC (01/12/2026), paiement unique, 24 h à partir du
 # PREMIER démarrage de session qui suit l'achat (pas de l'achat : on l'achète
 # à l'avance pour un événement). Un document par pass dans `light_passes`.
 # Acheté depuis MyStrow : rattaché au compte par client_reference_id (uid).
 # Acheté sur /shop : rattaché par l'adresse du paiement.
 _PASS_LIGHT_CAP = 500
 _PASS_LIGHT_S = 24 * 3600
-# Créés le 27/11/2026 (Stripe live) : produit prod_Vhw24PahtNnPvi, 72 € TTC,
-# lien buy.stripe.com/fZubIT48Jf7G48M7wM08g0g. Surchargeables par functions/.env.
-_PAYMENTLINK_PASS_LIGHT = "plink_1UgWAk1gGkNcl6cageqhP6Lm"
-_PRICE_PASS_LIGHT = "price_1UgWAd1gGkNcl6caIZjbbNlq"
+# Stripe live. 27/11/2026 : produit prod_Vhw24PahtNnPvi, 72 € TTC (ancien lien
+# plink_1UgWAk…, toujours reconnu). 01/12/2026 : 500 tél. → 99 € TTC (nouveau
+# prix + nouveau lien) et pass 1000 tél. à 299 € TTC (produit prod_VjGlOYLR7QC2QD).
+# Liens surchargeables par functions/.env (STRIPE_PAYMENTLINK_PASS_LIGHT[_1000]).
+_PAYMENTLINK_PASS_LIGHT = "plink_1UhoDu1gGkNcl6caROVpUDYk"
+_PRICE_PASS_LIGHT = "price_1UhoDS1gGkNcl6caQHi3rZry"
+_PAYMENTLINK_PASS_LIGHT_1000 = "plink_1UhoDv1gGkNcl6caZhytv8bB"
+_PRICE_PASS_LIGHT_1000 = "price_1UhoDe1gGkNcl6caVqCkHNgL"
+_PASS_LIGHT_CAPS = {"pass_light": 500, "pass_light_1000": 1000}
+
+
+def _pass_light_plan(session: dict) -> str:
+    """"pass_light" (500), "pass_light_1000" (1000) ou "" selon le Payment Link."""
+    lien = (session.get("payment_link") or "").strip()
+    if not lien:
+        return ""
+    if lien == _cfg("STRIPE_PAYMENTLINK_PASS_LIGHT_1000", _PAYMENTLINK_PASS_LIGHT_1000).strip():
+        return "pass_light_1000"
+    if lien in (_cfg("STRIPE_PAYMENTLINK_PASS_LIGHT", _PAYMENTLINK_PASS_LIGHT).strip(),
+                _PAYMENTLINK_PASS_LIGHT, "plink_1UgWAk1gGkNcl6cageqhP6Lm"):
+        return "pass_light"
+    return ""
 
 
 def _est_pass_light(session: dict) -> bool:
-    lien = (session.get("payment_link") or "").strip()
-    return bool(lien) and lien == _cfg("STRIPE_PAYMENTLINK_PASS_LIGHT", _PAYMENTLINK_PASS_LIGHT).strip()
+    return bool(_pass_light_plan(session))
 
 
 def _on_pass_light_checkout(session: dict, email: str, lang: str, amount_ttc,
@@ -1832,10 +1855,12 @@ def _on_pass_light_checkout(session: dict, email: str, lang: str, amount_ttc,
             uid = auth.get_user_by_email(email).uid
         except Exception:
             uid = ""   # pas encore de compte : le pass attend, rattaché à l'adresse
+    plan = _pass_light_plan(session) or "pass_light"
+    cap = _PASS_LIGHT_CAPS.get(plan, _PASS_LIGHT_CAP)
     ref = _get_db().collection("light_passes").document(session.get("id") or stripe_ref)
     ref.set({
-        "uid": uid, "email": (email or "").strip().lower(), "lang": lang,
-        "cap": _PASS_LIGHT_CAP, "duree_s": _PASS_LIGHT_S,
+        "uid": uid, "email": (email or "").strip().lower(), "lang": lang, "plan": plan,
+        "cap": cap, "duree_s": _PASS_LIGHT_S,
         "debut_utc": None, "fin_utc": None,
         "amount_ttc": amount_ttc, "stripe_ref": stripe_ref, "created_utc": time.time(),
     }, merge=True)
@@ -1843,20 +1868,22 @@ def _on_pass_light_checkout(session: dict, email: str, lang: str, amount_ttc,
     try:
         company_id = _axonaut_get_or_create_company(email, cust_name, address=cust_address,
                                                     vat_number=vat_number)
-        invoice_url = _axonaut_create_invoice(company_id, "pass_light", amount_ttc,
+        invoice_url = _axonaut_create_invoice(company_id, plan, amount_ttc,
                                               stripe_ref=stripe_ref, uid=uid,
                                               tax_rate_stripe=tax_rate, stripe_tax=stripe_tax) or ""
         if invoice_url:
             ref.update({"invoice_url": invoice_url})
     except Exception as e:
         print(f"[Pass] Facture Axonaut KO : {e}")
-    _email_pass_light(email, lang, invoice_url, compte=bool(uid))
-    _alert_admin("🎟 MyStrow Light : pass événement vendu",
-                 f"<p>{html_escape(email or '?')} - {amount_ttc} € TTC - compte : "
+    _email_pass_light(email, lang, invoice_url, compte=bool(uid), plan=plan)
+    _alert_admin(f"🎟 MyStrow Light : pass événement {cap} vendu",
+                 f"<p>{html_escape(email or '?')} - {amount_ttc} € TTC - {cap} téléphones - compte : "
                  f"{'oui' if uid else 'NON (rattaché à l’adresse du paiement)'}</p>")
 
 
-def _email_pass_light(email: str, lang: str = "fr", invoice_url: str = "", compte: bool = True) -> None:
+def _email_pass_light(email: str, lang: str = "fr", invoice_url: str = "", compte: bool = True,
+                      plan: str = "pass_light") -> None:
+    n = _PASS_LIGHT_CAPS.get(plan, _PASS_LIGHT_CAP)
     facture = ""
     if invoice_url:
         lien = html_escape(invoice_url)
@@ -1870,15 +1897,15 @@ def _email_pass_light(email: str, lang: str = "fr", invoice_url: str = "", compt
     if lang == "en":
         subject = "MyStrow Light - Your event pass is ready"
         content = f"""<h2>Your event pass is ready!</h2>
-<div class="box">🎟 &nbsp;<b>{_plan_label("pass_light", "en")}</b></div>
+<div class="box">🎟 &nbsp;<b>{_plan_label(plan, "en")}</b></div>
 <p>It starts the first time you <b>start a MyStrow Light session</b> (Connection › Control › MyStrow Light),
-then lasts 24 hours: up to 500 phones at the same time.</p>{sans_compte}{facture}"""
+then lasts 24 hours: up to {n} phones at the same time.</p>{sans_compte}{facture}"""
     else:
         subject = "MyStrow Light - Votre pass événement est prêt"
         content = f"""<h2>Votre pass événement est prêt !</h2>
-<div class="box">🎟 &nbsp;<b>{_plan_label("pass_light")}</b></div>
+<div class="box">🎟 &nbsp;<b>{_plan_label(plan)}</b></div>
 <p>Il démarre la première fois que vous <b>lancez une session MyStrow Light</b> (Connexion › Contrôle ›
-MyStrow Light), puis dure 24 heures : jusqu'à 500 téléphones en même temps.</p>{sans_compte}{facture}"""
+MyStrow Light), puis dure 24 heures : jusqu'à {n} téléphones en même temps.</p>{sans_compte}{facture}"""
     _send_email(email, subject, content, lang=lang)
 
 
@@ -1894,18 +1921,22 @@ def _pass_light_du_compte(uid: str, adresse: str, demarrage: bool) -> dict:
     now = time.time()
     actifs = [d.to_dict() for d in docs.values() if (d.to_dict().get("fin_utc") or 0) > now]
     if actifs:
-        return {"etat": "actif", "fin": max(x["fin_utc"] for x in actifs)}
+        return {"etat": "actif", "fin": max(x["fin_utc"] for x in actifs),
+                "cap": max(int(x.get("cap") or _PASS_LIGHT_CAP) for x in actifs)}
     neufs = sorted((d for d in docs.values() if not d.to_dict().get("debut_utc")),
                    key=lambda d: d.to_dict().get("created_utc") or 0)
     if not neufs:
-        return {"etat": "", "fin": 0}
+        return {"etat": "", "fin": 0, "cap": 0}
+    # Plusieurs pass neufs : le plus gros d'abord (celui qu'on a acheté pour ce soir).
+    neufs.sort(key=lambda d: -int(d.to_dict().get("cap") or _PASS_LIGHT_CAP))
+    cap_neuf = int(neufs[0].to_dict().get("cap") or _PASS_LIGHT_CAP)
     if not demarrage:
-        return {"etat": "dispo", "fin": 0}
+        return {"etat": "dispo", "fin": 0, "cap": cap_neuf}
     d = neufs[0]
     fin = now + float(d.to_dict().get("duree_s") or _PASS_LIGHT_S)
     d.reference.update({"debut_utc": now, "fin_utc": fin, "uid": uid})
-    print(f"[Pass] démarré {uid} jusqu'à {_fmt_date_iso(fin)}")
-    return {"etat": "actif", "fin": fin}
+    print(f"[Pass] démarré {uid} ({cap_neuf} tél.) jusqu'à {_fmt_date_iso(fin)}")
+    return {"etat": "actif", "fin": fin, "cap": cap_neuf}
 
 
 def _pack_from_session(session: dict) -> dict | None:
@@ -5018,6 +5049,153 @@ def ga4_visits(req: https_fn.Request) -> https_fn.Response:
             status=500, headers={"Content-Type": "application/json", **_GA4_CORS})
 
 
+# ---------------------------------------------------------------------------
+# Vues publiques des tutoriels (page /blog du site) : GA4 12 mois + YouTube
+# ---------------------------------------------------------------------------
+# Public en lecture seule : ne renvoie QUE les compteurs des chemins / vidéos
+# demandés. Cache Firestore 6 h (doc cache/tuto_views) pour ne pas solliciter
+# GA4 ni YouTube à chaque visite de la page.
+
+_TUTO_CACHE_TTL = 6 * 3600
+_TUTO_CORS = {
+    "Access-Control-Allow-Origin":  "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+}
+
+
+def _tuto_norm_path(p: str) -> str:
+    p = (p or "").split("?", 1)[0].split("#", 1)[0].strip().lower()
+    p = p.strip("/")
+    if p.endswith(".html"):
+        p = p[:-5]
+    return p
+
+
+_TUTO_LANGS = ("en", "de", "es", "pt", "it")
+
+
+def _tuto_all_langs(pages: dict, p: str) -> int:
+    """Vues d'une page additionnées sur toutes ses versions linguistiques."""
+    slug = p.split("/", 1)[1] if p.split("/", 1)[0] in _TUTO_LANGS and "/" in p else p
+    return int(pages.get(slug, 0)) + sum(int(pages.get(f"{l}/{slug}", 0)) for l in _TUTO_LANGS)
+
+
+def _tuto_ga4_views() -> dict:
+    """{chemin normalisé: vues} sur les 365 derniers jours (screenPageViews)."""
+    from google.analytics.data_v1beta import BetaAnalyticsDataClient
+    from google.analytics.data_v1beta.types import (
+        DateRange, Dimension, Metric, RunReportRequest,
+    )
+    client = BetaAnalyticsDataClient()
+    resp = client.run_report(RunReportRequest(
+        property=f"properties/{_GA4_PROPERTY_ID}",
+        dimensions=[Dimension(name="pagePath")],
+        metrics=[Metric(name="screenPageViews")],
+        date_ranges=[DateRange(start_date="2020-01-01", end_date="today")],  # depuis toujours
+        limit=5000,
+    ))
+    out = {}
+    for row in resp.rows:
+        k = _tuto_norm_path(row.dimension_values[0].value)
+        if not k:
+            continue
+        try:
+            v = int(row.metric_values[0].value or 0)
+        except (TypeError, ValueError):
+            v = 0
+        out[k] = out.get(k, 0) + v
+    return out
+
+
+def _tuto_youtube_views(ids: list) -> dict:
+    """{id vidéo: vues}. Clé YOUTUBE_API_KEY si définie, sinon le compte de
+    service de la fonction (API « YouTube Data API v3 » activée sur le projet)."""
+    if not ids:
+        return {}
+    params = {"part": "statistics", "id": ",".join(ids[:50])}
+    headers = {}
+    key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if key:
+        params["key"] = key
+    else:
+        import google.auth
+        import google.auth.transport.requests
+        creds, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/youtube.readonly"])
+        creds.refresh(google.auth.transport.requests.Request())
+        headers["Authorization"] = f"Bearer {creds.token}"
+    url = "https://www.googleapis.com/youtube/v3/videos?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    out = {}
+    for it in data.get("items", []):
+        try:
+            out[it["id"]] = int(it.get("statistics", {}).get("viewCount", 0))
+        except (TypeError, ValueError, KeyError):
+            pass
+    return out
+
+
+@https_fn.on_request(max_instances=3)
+def tuto_views(req: https_fn.Request) -> https_fn.Response:
+    """GET ?paths=slug1,slug2&yt=id1,id2 → {"pages": {slug: vues}, "youtube": {id: vues}}."""
+    if req.method == "OPTIONS":
+        return https_fn.Response("", status=204, headers=_TUTO_CORS)
+
+    paths = [_tuto_norm_path(p) for p in (req.args.get("paths", "") or "").split(",")]
+    paths = [p for p in paths if p and re.fullmatch(r"[a-z0-9/_-]{1,120}", p)][:100]
+    yt = [i.strip() for i in (req.args.get("yt", "") or "").split(",")]
+    yt = [i for i in yt if re.fullmatch(r"[A-Za-z0-9_-]{11}", i)][:50]
+
+    ref = _get_db().collection("cache").document("tuto_views")
+    now = time.time()
+    cache = {}
+    try:
+        snap = ref.get()
+        cache = (snap.to_dict() or {}) if snap.exists else {}
+    except Exception as e:
+        print(f"[tuto_views] lecture cache : {e}")
+
+    pages = cache.get("pages") or {}
+    if (not pages or cache.get("pages_v") != 2
+            or now - float(cache.get("pages_ts", 0)) > _TUTO_CACHE_TTL):
+        try:
+            pages = _tuto_ga4_views()
+            cache["pages"], cache["pages_ts"], cache["pages_v"] = pages, now, 2
+            cache["_dirty"] = True
+        except Exception as e:
+            print(f"[tuto_views] GA4 : {e}")
+
+    ytc = cache.get("youtube") or {}
+    stale = [i for i in yt if i not in ytc
+             or now - float(cache.get("youtube_ts", 0)) > _TUTO_CACHE_TTL]
+    if stale:
+        try:
+            ytc.update(_tuto_youtube_views(sorted(set(yt))))
+            cache["youtube"], cache["youtube_ts"] = ytc, now
+            cache["_dirty"] = True
+        except Exception as e:
+            print(f"[tuto_views] YouTube : {e}")
+
+    if cache.pop("_dirty", False):
+        try:
+            ref.set(cache)
+        except Exception as e:
+            print(f"[tuto_views] écriture cache : {e}")
+
+    body = {
+        # Toutes langues additionnées : /slug + /en/slug + /de/slug… (les articles
+        # gardent le même slug dans chaque langue).
+        "pages":   {p: _tuto_all_langs(pages, p) for p in paths},
+        "youtube": {i: int(ytc[i]) for i in yt if i in ytc},
+        "periode": "depuis toujours, toutes langues",
+    }
+    return https_fn.Response(
+        json.dumps(body), status=200,
+        headers={"Content-Type": "application/json",
+                 "Cache-Control": "public, max-age=1800", **_TUTO_CORS})
+
+
 # Liens de paiement Stripe → offre. Même table que STRIPE_OFFRES dans
 # mystrow_site/cookie-consent.js : à compléter des deux côtés à chaque nouveau lien.
 _STRIPE_OFFRES = {
@@ -6372,60 +6550,184 @@ def _boitier_relance_due(lic: dict, months: int, now: float) -> tuple[int, int] 
 def _email_boitier_relance(email: str, expiry_ts: float, days_left: int,
                            months: int, dernier: bool, lang: str = "fr") -> None:
     date = _fmt_date(expiry_ts, lang)
-    url  = (f"{_TARIFS_URL.get(lang, _TARIFS_URL['fr'])}"
-            f"?utm_source=mystrow&utm_medium=email"
-            f"&utm_campaign=relance_boitier_{months}m")
-    if lang == "en":
+    # Les UTM AVANT l'ancre : après un `#`, ils feraient partie du fragment
+    # (GA4 ne les voit pas, et l'ancre `#formules` ne correspond plus).
+    base, _, ancre = _TARIFS_URL.get(lang, _TARIFS_URL["fr"]).partition("#")
+    url  = (f"{base}?utm_source=mystrow&utm_medium=email"
+            f"&utm_campaign=relance_boitier_{months}m"
+            f"{'#' + ancre if ancre else ''}")
+    en = lang == "en"
+    if en:
         quand = "tomorrow" if days_left <= 1 else f"in {days_left} days"
-        subject = (f"MyStrow - Your license ends {quand}" if dernier
-                   else f"MyStrow - Your license ends on {date}")
         if dernier:
-            titre = f"Last reminder: your license ends {quand}"
+            subject = f"🚨 Last reminder: your MyStrow license ends {quand}"
+            titre   = f"Your license ends {quand}"
         elif months > 3:
-            titre = "Your year of MyStrow is coming to an end"
+            subject = f"⏳ Your year of MyStrow ends on {date}"
+            titre   = "Your year of MyStrow is coming to an end"
         else:
-            titre = f"{days_left} days left on your MyStrow license"
+            subject = f"⏳ {days_left} days left on your MyStrow license"
+            titre   = "Keep the show going"
         intro = ("It has been almost a year since you started using MyStrow with "
                  "your USB-DMX interface. " if months > 3 else "")
-        content = f"""
-<h2>{titre}</h2>
-<p>{intro}The license included with your interface ends on <b>{date}</b>.</p>
-<p>To keep going without interruption, pick a plan before that date:
-monthly, yearly or lifetime. It takes two minutes online and your license is
-extended automatically.</p>
-<div class="box">⚠️ &nbsp;Pay with the <b>same email address</b>: <b>{email}</b><br>
-That is what links your payment to your account. With another address, a new
-account would be created.</div>
-<a class="btn" href="{url}">Choose my plan</a>
-<p>Your shows stay on your computer and your interface keeps working: nothing
-is lost when the license ends.</p>
-"""
+        t = {
+            "pre":    f"Your MyStrow license ends on {date}. Two minutes to keep going.",
+            "tag":    "Last reminder" if dernier else "License reminder",
+            "unite":  "day left" if days_left <= 1 else "days left",
+            "fin":    f"Ends on {date}",
+            "texte":  (f"{intro}The license included with your interface ends on "
+                       f"<b style=\"color:#f4f1e8\">{date}</b>. Pick a plan before that "
+                       "date and your license is extended automatically, with no "
+                       "interruption."),
+            "formules": ("Monthly", "Yearly", "Lifetime"),
+            "cta":    "Choose my plan",
+            "mail_t": "Pay with the same email address",
+            "mail_d": ("That is what links your payment to your account. With "
+                       "another address, a new account would be created."),
+            "rassure": ("Your shows stay on your computer",
+                        "Your interface keeps working",
+                        "Two minutes online, that's all"),
+            "aide":   "A question? Everything is on",
+            "auto":   "This email is sent automatically, please do not reply.",
+            "slogan": "Professional lighting control software",
+        }
     else:
         quand = "demain" if days_left <= 1 else f"dans {days_left} jours"
-        subject = (f"MyStrow - Votre licence se termine {quand}" if dernier
-                   else f"MyStrow - Votre licence se termine le {date}")
         if dernier:
-            titre = f"Dernier rappel : votre licence se termine {quand}"
+            subject = f"🚨 Dernier rappel : votre licence MyStrow se termine {quand}"
+            titre   = f"Votre licence se termine {quand}"
         elif months > 3:
-            titre = "Votre année MyStrow touche à sa fin"
+            subject = f"⏳ Votre année MyStrow se termine le {date}"
+            titre   = "Votre année MyStrow touche à sa fin"
         else:
-            titre = f"Plus que {days_left} jours de licence MyStrow"
+            subject = f"⏳ Plus que {days_left} jours de licence MyStrow"
+            titre   = "Le show continue ?"
         intro = ("Voilà bientôt un an que vous utilisez MyStrow avec votre "
                  "boîtier USB-DMX. " if months > 3 else "")
-        content = f"""
-<h2>{titre}</h2>
-<p>{intro}La licence livrée avec votre boîtier se termine le <b>{date}</b>.</p>
-<p>Pour continuer sans coupure, choisissez une formule avant cette date :
-mensuelle, annuelle ou à vie. Cela se règle en ligne en deux minutes et votre
-licence est prolongée automatiquement.</p>
-<div class="box">⚠️ &nbsp;Payez avec la <b>même adresse email</b> : <b>{email}</b><br>
-C'est elle qui relie le paiement à votre compte. Avec une autre adresse, un
-nouveau compte serait créé.</div>
-<a class="btn" href="{url}">Choisir ma formule</a>
-<p>Vos shows restent sur votre ordinateur et votre boîtier continue de
-fonctionner : rien n'est perdu à la fin de la licence.</p>
-"""
-    _send_email(email, subject, content, lang=lang, raise_on_error=True)
+        t = {
+            "pre":    f"Votre licence MyStrow se termine le {date}. Deux minutes pour continuer.",
+            "tag":    "Dernier rappel" if dernier else "Rappel licence",
+            "unite":  "jour restant" if days_left <= 1 else "jours restants",
+            "fin":    f"Fin le {date}",
+            "texte":  (f"{intro}La licence livrée avec votre boîtier se termine le "
+                       f"<b style=\"color:#f4f1e8\">{date}</b>. Choisissez une formule "
+                       "avant cette date : votre licence est prolongée "
+                       "automatiquement, sans aucune coupure."),
+            "formules": ("Mensuelle", "Annuelle", "À vie"),
+            "cta":    "Choisir ma formule",
+            "mail_t": "Payez avec la même adresse email",
+            "mail_d": ("C'est elle qui relie le paiement à votre compte. Avec une "
+                       "autre adresse, un nouveau compte serait créé."),
+            "rassure": ("Vos shows restent sur votre ordinateur",
+                        "Votre boîtier continue de fonctionner",
+                        "Deux minutes en ligne, c'est tout"),
+            "aide":   "Une question ? Tout est sur",
+            "auto":   "Cet email est envoyé automatiquement, merci de ne pas y répondre.",
+            "slogan": "Logiciel de contrôle lumière professionnel",
+        }
+    html = _relance_boitier_html(t, titre, days_left, email, url, dernier, lang)
+    _send_email(email, subject, html, lang=lang, raise_on_error=True,
+                full_html=True)
+
+
+def _relance_boitier_html(t: dict, titre: str, days_left: int, email: str,
+                          url: str, dernier: bool, lang: str) -> str:
+    """Mail de relance aux couleurs du site (noir #080807, jaune #E2CE16).
+
+    Tableaux + styles en ligne : Gmail et Outlook ignorent une bonne partie du
+    CSS en <style>. Les polices du site (Bebas Neue, Barlow Condensed) ne
+    s'affichent que dans Apple Mail / iOS ; ailleurs, repli sur Impact / Arial."""
+    Y, BG, CARD, TXT, MUT, LINE = ("#E2CE16", "#080807", "#121210",
+                                   "#f4f1e8", "#8a857e", "#2a2824")
+    alerte  = "#ff5555" if dernier else Y
+    display = "'Bebas Neue',Impact,'Arial Narrow Bold',sans-serif"
+    cond    = "'Barlow Condensed','Arial Narrow',Arial,sans-serif"
+    body    = "Inter,'Segoe UI',Arial,sans-serif"
+    chips = "".join(
+        f'<td style="padding:0 4px"><span style="display:inline-block;'
+        f'background-color:{CARD};border:1px solid {LINE};border-radius:999px;padding:6px 14px;'
+        f'font:600 13px {cond};letter-spacing:1px;text-transform:uppercase;'
+        f'color:{TXT}">{f}</span></td>' for f in t["formules"])
+    rassure = "".join(
+        f'<tr><td style="padding:5px 0;font:14px {body};color:{TXT}">'
+        f'<span style="color:{Y};font-weight:bold">✓</span>&nbsp;&nbsp;{r}</td></tr>'
+        for r in t["rassure"])
+    return f"""<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark">
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+</head><body bgcolor="{BG}" style="margin:0;padding:0;background-color:{BG}">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0">{t["pre"]}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="{BG}" style="background-color:{BG}">
+<tr><td align="center" style="padding:28px 12px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px">
+
+<tr><td style="padding:0 4px 18px">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
+    <td style="font:32px/1 {display};letter-spacing:3px;color:{TXT}">MY<span style="color:{Y}">STROW</span></td>
+    <td align="right"><table role="presentation" cellpadding="0" cellspacing="0" align="right"><tr>
+      <td bgcolor="{alerte}" style="background-color:{alerte};border-radius:4px;padding:5px 10px;
+      font:700 12px {cond};letter-spacing:1.5px;text-transform:uppercase;color:{BG}">{t["tag"]}</td>
+    </tr></table></td>
+  </tr></table>
+</td></tr>
+
+<tr><td bgcolor="{CARD}" style="background-color:{CARD};border:1px solid {LINE};border-top:4px solid {Y};border-radius:14px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="{CARD}" style="background-color:{CARD};border-radius:14px">
+
+<tr><td align="center" style="padding:36px 28px 8px">
+  <div style="font:120px/0.9 {display};color:{alerte};letter-spacing:2px">{days_left}</div>
+  <div style="font:700 18px {cond};color:{TXT};letter-spacing:4px;text-transform:uppercase;padding-top:6px">{t["unite"]}</div>
+  <div style="font:14px {body};color:{MUT};padding-top:6px">{t["fin"]}</div>
+</td></tr>
+
+<tr><td style="padding:22px 32px 0">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td height="1" bgcolor="{LINE}"
+    style="background-color:{LINE};height:1px;line-height:1px;font-size:0">&nbsp;</td></tr></table>
+</td></tr>
+
+<tr><td style="padding:24px 32px 0">
+  <h1 style="margin:0 0 12px;font:34px/1.05 {display};letter-spacing:1px;color:{TXT}">{titre}</h1>
+  <p style="margin:0;font:15px/1.65 {body};color:#c9c4ba">{t["texte"]}</p>
+</td></tr>
+
+<tr><td align="center" style="padding:22px 28px 0">
+  <table role="presentation" cellpadding="0" cellspacing="0"><tr>{chips}</tr></table>
+</td></tr>
+
+<tr><td align="center" style="padding:24px 28px 4px">
+  <table role="presentation" cellpadding="0" cellspacing="0"><tr>
+    <td align="center" bgcolor="{Y}" style="background-color:{Y};border-radius:8px">
+      <a href="{url}" style="display:inline-block;padding:16px 38px;font:700 18px {cond};
+        letter-spacing:2px;text-transform:uppercase;color:{BG};text-decoration:none">{t["cta"]} &rarr;</a>
+    </td></tr></table>
+</td></tr>
+
+<tr><td style="padding:24px 32px 0">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#1b1a16"
+    style="background-color:#1b1a16;border-left:3px solid {Y};border-radius:6px"><tr>
+    <td style="padding:14px 18px;font:14px/1.55 {body};color:#c9c4ba">
+      <span style="font:700 15px {cond};letter-spacing:1px;text-transform:uppercase;color:{TXT}">⚠️&nbsp; {t["mail_t"]}</span><br>
+      <a href="mailto:{email}" style="color:{Y};text-decoration:none;font-weight:bold">{email}</a><br>{t["mail_d"]}
+    </td></tr></table>
+</td></tr>
+
+<tr><td style="padding:22px 32px 30px">
+  <table role="presentation" cellpadding="0" cellspacing="0">{rassure}</table>
+</td></tr>
+
+</table>
+</td></tr>
+
+<tr><td align="center" style="padding:22px 16px 0;font:12px/1.7 {body};color:{MUT}">
+  {t["aide"]} <a href="https://mystrow.fr/{'en/' if lang == 'en' else ''}aide" style="color:{Y};text-decoration:none">mystrow.fr/aide</a><br>
+  <span style="font:600 12px {cond};letter-spacing:2px;text-transform:uppercase;color:{TXT}">MyStrow</span>
+  &nbsp;·&nbsp; {t["slogan"]}<br>{t["auto"]}
+</td></tr>
+
+</table>
+</td></tr></table>
+</body></html>"""
 
 
 def _run_boitier_relances(now: float | None = None, dry_run: bool = False) -> list[dict]:
@@ -6868,16 +7170,16 @@ def up_ticket(req: https_fn.Request) -> https_fn.Response:
         print(f"[Up] lecture licence {uid} : {e}")
         return https_fn.Response(json.dumps({"error": "unavailable"}), status=503,
                                  content_type="application/json")
-    # Pass événement : 500 téléphones pendant 24 h, même sans licence. Il ne
+    # Pass événement : 500 ou 1000 téléphones pendant 24 h, même sans licence. Il ne
     # démarre qu'au lancement réel d'une session (« demarrage »), jamais à la
     # simple ouverture de la fenêtre MyStrow Light.
-    pass_info = {"etat": "", "fin": 0}
+    pass_info = {"etat": "", "fin": 0, "cap": 0}
     try:
         pass_info = _pass_light_du_compte(uid, adresse_compte, bool(body.get("demarrage")))
     except Exception as e:
         print(f"[Up] lecture pass {uid} : {e}")
     if pass_info["etat"] == "actif":
-        cap = max(cap, _PASS_LIGHT_CAP)
+        cap = max(cap, int(pass_info.get("cap") or _PASS_LIGHT_CAP))
         plan = plan or "pass"
     elif pass_info["etat"] == "dispo" and not cap:
         # Pass acheté sans licence, pas encore démarré : on laisse lancer la

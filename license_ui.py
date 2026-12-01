@@ -1525,7 +1525,9 @@ class ActivationDialog(QDialog):
                               ("incorrect", "mot de passe", "invalid", "password"))
             # Limite d'appareils (message de firebase_client.add_machine,
             # traduit : on compare au texte de la langue courante)
-            trop_de_postes = tr("fbc3_044") in message or "2 appareils" in message
+            # (2e ligne seulement : la 1re contient le nombre de postes)
+            trop_de_postes = (tr("fbc3_044").splitlines()[-1] in message
+                              or "appareils maximum" in message)
             self._btn_send_pwd.setVisible(wrong_creds and not trop_de_postes)
             self._btn_manage_devices.setVisible(trop_de_postes)
 
