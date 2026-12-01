@@ -295,10 +295,19 @@ def build_local_installer(version):
         f"--noconfirm main.py\n"
     )
 
-    result = subprocess.run(
-        ["cmd.exe", "/c", str(bat_path).replace("/", "\\")],
-        cwd=str(BASE_DIR),
-    )
+    # PyInstaller en ligne de commande RÉÉCRIT MyStrow.spec (spec minimal, sans
+    # BUNDLE macOS ni données) : commité par la release, il a cassé le build Mac
+    # de la 3.2.25 (01/12/2026, aucun .app produit). Le spec suivi est restauré.
+    spec_path = BASE_DIR / "MyStrow.spec"
+    spec_avant = spec_path.read_bytes() if spec_path.exists() else None
+    try:
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(bat_path).replace("/", "\\")],
+            cwd=str(BASE_DIR),
+        )
+    finally:
+        if spec_avant is not None:
+            spec_path.write_bytes(spec_avant)
     bat_path.unlink(missing_ok=True)
 
     if result.returncode != 0:
@@ -406,10 +415,19 @@ def build_admin_panel_exe():
         f"--noconfirm admin_panel.py\n"
     )
 
-    result = subprocess.run(
-        ["cmd.exe", "/c", str(bat_path).replace("/", "\\")],
-        cwd=str(BASE_DIR),
-    )
+    # PyInstaller en ligne de commande RÉÉCRIT MyStrow.spec (spec minimal, sans
+    # BUNDLE macOS ni données) : commité par la release, il a cassé le build Mac
+    # de la 3.2.25 (01/12/2026, aucun .app produit). Le spec suivi est restauré.
+    spec_path = BASE_DIR / "MyStrow.spec"
+    spec_avant = spec_path.read_bytes() if spec_path.exists() else None
+    try:
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(bat_path).replace("/", "\\")],
+            cwd=str(BASE_DIR),
+        )
+    finally:
+        if spec_avant is not None:
+            spec_path.write_bytes(spec_avant)
     bat_path.unlink(missing_ok=True)
 
     if result.returncode != 0:
