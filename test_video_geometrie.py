@@ -442,6 +442,61 @@ def test_tout_reinitialiser_en_place():
     d.accept()
 
 
+def test_image_fixe_suit_le_reglage():
+    """Une image de la playlist subit le cadrage ET les 4 coins, comme la video.
+
+    Avant (07/12/2026), elle passait par un QLabel sur une autre page : le
+    reglage de la dalle et la mire l'ignoraient completement.
+    """
+    from PySide6.QtGui import QPixmap, QPolygonF
+    from PySide6.QtCore import QRectF
+    s = _surface()
+    pm = QPixmap(400, 400); pm.fill(QColor("red"))
+    s.set_still(pm)
+    assert s.has_still() and s._still.isVisible() and not s.item.isVisible()
+    x, y, w, h = s._base_rect()
+    assert abs(w - h) < 1, "le cadrage doit suivre le ratio de l'IMAGE (carre)"
+    g = s.geometry_settings()
+    g.corners[0] = [0.05, 0.05]
+    s.set_geometry_settings(g)
+    poly = s._still.mapToScene(QRectF(s._still.pixmap().rect()))
+    tl = poly.at(0)
+    assert abs(tl.x() - (x + 0.05 * 1000)) < 1 and abs(tl.y() - (y + 0.05 * 500)) < 1,         "le coin HG de l'image doit suivre le coin regle"
+    s.set_still(None)
+    assert not s._still.isVisible() and s.item.isVisible()
+
+
+def test_coins_invalides_signales():
+    """Coins croises : la sortie se replie, et warp_ok() le dit au panneau."""
+    s = _surface()
+    g = s.geometry_settings()
+    assert s.warp_ok()
+    g.corners[0] = [0.9, 0.9]      # HG tire au-dela de BD : noeud papillon
+    s.set_geometry_settings(g)
+    assert not s.warp_ok()
+    g.reset_corners(); s.set_geometry_settings(g)
+    assert s.warp_ok()
+
+
+def test_mire_visible_sortie_au_noir():
+    """Mire allumee pendant un noir : page video vide, puis retour au noir."""
+    from main_window import VideoOutputWindow
+    from PySide6.QtGui import QPixmap
+    win = VideoOutputWindow()
+    surf = win.video_widget
+    win.show_black()
+    surf.set_adjust_mode(True)
+    assert win.stack.currentIndex() == win.PAGE_VIDEO
+    assert not surf.item.isVisible() and not surf._still.isVisible()
+    pm = QPixmap(10, 10); pm.fill(QColor("red"))
+    win.show_image(pm)
+    assert win.stack.currentIndex() == win.PAGE_VIDEO and surf._still.isVisible()
+    win.show_black()
+    assert win.stack.currentIndex() == win.PAGE_VIDEO and not surf._still.isVisible()
+    surf.set_adjust_mode(False)
+    assert win.stack.currentIndex() == win.PAGE_BLACK
+
+
 if __name__ == "__main__":
     import sys
     tests = [(n, f) for n, f in sorted(globals().items())

@@ -29,7 +29,7 @@ BUILTIN_FIXTURES = [
     # garder MYSTROW_UP_FABRICANT de crowd_link synchronisé.
     # Fixture intégrée (et non bibliothèque Firebase) : elle ne marche qu'avec
     # le code de la release qui l'accompagne.
-    {"name": "MyStrow Light · Téléphones du public",     "manufacturer": "MyStrow Light", "fixture_type": "PAR LED",        "group": "face",   "profile": ["R","G","B","Dim","Strobe"],                            "builtin": _B},
+    {"name": "MyStrow Light",                            "manufacturer": "MyStrow Light", "fixture_type": "PAR LED",        "group": "face",   "profile": ["R","G","B","Dim","Strobe"],                            "builtin": _B},
 
     # ──────────────────────────────────────────────────────────────────────────
     # Générique  (profils de base, sans marque spécifique)

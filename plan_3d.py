@@ -1681,10 +1681,11 @@ class Plan3DWindow(QMainWindow):
         menu.addSeparator()
 
         # Prism toggle
+        from core import PRISM_ON_DMX
         prism_val = getattr(proj, 'prism', 0)
         a_prism   = menu.addAction(("✦  Prisme  ●  ON" if prism_val > 0 else "✦  Prisme  ○  OFF"))
         a_prism.setCheckable(True); a_prism.setChecked(prism_val > 0)
-        a_prism.triggered.connect(lambda chk: _set('prism', 128 if chk else 0))
+        a_prism.triggered.connect(lambda chk: _set('prism', PRISM_ON_DMX if chk else 0))
 
         def _slider_action(label_text, attr):
             w = QWidget(); w.setStyleSheet("background:#1a1a2a; padding:0px;")

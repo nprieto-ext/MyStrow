@@ -362,6 +362,8 @@ class LiveAudioEngine(QObject):
         self._last_beat_ts   = 0.0
         self._bpm            = 0.0
         self._elapsed_ms     = 0
+        # Total retiré par `_trim_if_needed` : `show_ms` = horloge qui ne recule jamais.
+        self._trimmed_ms     = 0
 
         # Section (détection temps réel)
         self._section_state  = 'verse'
@@ -414,6 +416,7 @@ class LiveAudioEngine(QObject):
         self.audio_ai.set_dominant_color(dominant_color)
 
         self._elapsed_ms          = 0
+        self._trimmed_ms          = 0
         self._manual_bpm          = False
         self._last_beat_ts        = time.monotonic()
         self._last_clock_ts       = 0.0
@@ -1454,6 +1457,19 @@ class LiveAudioEngine(QObject):
     _MAX_ENERGY_FRAMES = 18000   # 15 min à 50 ms/chunk
     _TRIM_TO           = 9000    # garder 7.5 min après trim
 
+    @property
+    def show_ms(self) -> int:
+        """Temps du show (ms) pour le rendu : ne recule JAMAIS.
+
+        `_elapsed_ms` indexe `energy_map` / `beats` et recule donc de 450 s à
+        chaque trim (~16 min de Live, puis toutes les ~8 min). Le rendu de
+        main_window pose des échéances absolues (flash / strobe jusqu'à t,
+        changement de motif à t) : avec `_elapsed_ms`, elles se retrouvaient
+        7 min 30 dans le futur - blanc ou strobe tenu, lumières figées, qu'on
+        ne débloquait qu'en changeant de mode IA (client, 06/12/2026).
+        """
+        return self._elapsed_ms + self._trimmed_ms
+
     def _trim_if_needed(self):
         """Borne energy_map et beats pour éviter une croissance infinie."""
         em = self.audio_ai.energy_map
@@ -1465,6 +1481,7 @@ class LiveAudioEngine(QObject):
         del em[:trim_n]
         self.audio_ai.beats = [b - trim_ms for b in self.audio_ai.beats if b >= trim_ms]
         self._elapsed_ms   -= trim_ms
+        self._trimmed_ms   += trim_ms   # `show_ms` continue, lui, sans à-coup
         # Soft reset des indices de beat (transition ~1 bar)
         self.audio_ai._last_beat_idx   = len(self.audio_ai.beats) - 1
         self.audio_ai._beat_group_count = max(0, self.audio_ai._beat_group_count - trim_n)

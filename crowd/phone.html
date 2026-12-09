@@ -189,12 +189,52 @@ document.querySelectorAll("[data-a]").forEach(e => e.setAttribute("aria-label", 
     if (metaTheme) metaTheme.setAttribute("content", c);
   }
 
+  // ── Show préparé : bandes de couleurs (25 images/s, [R,G,B,Strobe] par zone)
+  // téléchargées une fois, puis jouées ICI, calées sur l'horloge du serveur.
+  // MyStrow n'envoie plus que « play » (bande + position) : la lumière continue
+  // en rythme même si la 4G décroche. Les corrections (o=1) passent par-dessus.
+  const IMG_MS = 40;
+  const bandes = {};            // clé → {nz, d: Uint8Array}
+  const enCours = {};           // clé → téléchargement lancé
+  let play = null;              // {k, pos, ts}
+  let ovActuel = null, ovJusqua = 0;
+  function charger(k, nz, delai) {
+    if (bandes[k] || enCours[k]) return;
+    enCours[k] = true;
+    setTimeout(async () => {
+      for (let essai = 0; essai < 6 && !bandes[k]; essai++) {
+        try {
+          const r = await fetch(`/seq/${sid}/${k}`);
+          if (r.ok) { bandes[k] = {nz, d: new Uint8Array(await r.arrayBuffer())}; break; }
+          if (r.status === 404) break;
+        } catch (e) {}
+        await new Promise(ok => setTimeout(ok, 1000 + Math.random() * 3000));
+      }
+      delete enCours[k];
+    }, delai);
+  }
+  const NOIR = [0, 0, 0, 255, 0];
+  function imageBande(t) {
+    const b = play && bandes[play.k];
+    if (!b) return null;
+    const i = Math.max(0, Math.floor((play.pos + (t - play.ts)) / IMG_MS));
+    const o = (i * b.nz + zone % b.nz) * 4;
+    if (o + 3 >= b.d.length) return NOIR;      // fin du titre
+    return [b.d[o], b.d[o + 1], b.d[o + 2], 255, b.d[o + 3]];
+  }
+
   let actuel = null;            // [R, G, B, Dim, Strobe] de ma zone
   function boucle() {
     const t = srvNow();
     let dernier = null;
-    while (file.length && file[0].at <= t) dernier = file.shift();
-    if (dernier) actuel = dernier.z[zone % dernier.z.length] || [0, 0, 0, 255, 0];
+    while (file.length && file[0].at <= t) {
+      const m = file.shift();
+      if (m.t === "o0") { ovJusqua = 0; continue; }
+      if (m.o) { ovActuel = m.z[zone % m.z.length] || NOIR; ovJusqua = m.at + 1000; continue; }
+      dernier = m;
+    }
+    if (dernier) actuel = dernier.z[zone % dernier.z.length] || NOIR;
+    if (play && bandes[play.k]) actuel = (t < ovJusqua && ovActuel) ? ovActuel : imageBande(t);
     if (actuel && !fin) {
       const k = actuel[3] / 255;
       let r = Math.round(actuel[0] * k), g = Math.round(actuel[1] * k), b = Math.round(actuel[2] * k);
@@ -255,6 +295,14 @@ document.querySelectorAll("[data-a]").forEach(e => e.setAttribute("aria-label", 
         attente = false;
         $("ecran").classList.add("cache");   // fin de l'attente : l'écran devient la lumière
       } else if (m.t === "p") surPong(m);
+      else if (m.t === "m") {
+        // Bandes disponibles : téléchargement étalé (0-4 s) pour ne pas
+        // envoyer des milliers de requêtes à la même milliseconde.
+        for (const k in m.seq) charger(k, m.seq[k], Math.random() * 4000);
+      } else if (m.t === "play") {
+        play = m.k ? m : null;
+        if (!play) actuel = null;   // retour au direct : on attend l'état frais
+      } else if (m.t === "o0") { file.push(m); file.sort((a, b) => a.at - b.at); }
       else if (m.t === "s") { file.push(m); file.sort((a, b) => a.at - b.at); if (file.length > 200) file.splice(0, file.length - 200); }
       else if (m.t === "full") { fin = true; ecranFin(t("full", {cap: m.cap})); }
       else if (m.t === "end") { fin = true; ecranFin(t("end")); }

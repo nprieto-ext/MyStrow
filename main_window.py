@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QProgressBar, QApplication, QLineEdit, QStackedWidget,
     QHeaderView, QCheckBox, QTextEdit, QToolTip, QDialogButtonBox,
     QLayout, QSizePolicy, QGraphicsScene, QGraphicsView, QGraphicsRectItem,
-    QGraphicsItem, QGraphicsPathItem, QGroupBox,
+    QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGroupBox,
     QDoubleSpinBox
 )
 from PySide6.QtCore import (
@@ -236,6 +236,7 @@ from core import (
     fixture_motor_only,
     fix_machine_profile,
     GOBO_SLOT_COUNT, GOBO_SLOT_NAMES, gobo_slot_dmx,
+    live_gobo_reference, live_gobo_dmx,
 )
 from i18n import get_language, set_language, tr, tr_name
 from projector import Projector
@@ -3266,9 +3267,20 @@ class _GeometryAdjustItem(QGraphicsItem):
         p.drawLine(pts[1], pts[3])
 
         # ── Contour ───────────────────────────────────────────────────────
-        p.setPen(QPen(QColor(0, 212, 255, 230), 2))
+        # Rouge quand la sortie ignore ces coins (croises / alignes) : sans ca,
+        # la mire montrait une deformation que l'image ne suivait pas.
+        bad = not self._surface.warp_ok()
+        p.setPen(QPen(QColor(255, 60, 60, 240) if bad else QColor(0, 212, 255, 230),
+                      3 if bad else 2))
         p.setBrush(Qt.NoBrush)
         p.drawPolygon(QPolygonF(pts))
+        if bad:
+            v = self._surface.viewport()
+            fb = QFont(); fb.setPixelSize(max(14, v.height() // 30)); fb.setBold(True)
+            p.setFont(fb)
+            box = QRectF(v.width() * 0.1, 0, v.width() * 0.8, v.height())
+            p.setPen(QColor(255, 60, 60))
+            p.drawText(box, Qt.AlignCenter | Qt.TextWordWrap, tr("vg_warp_invalid"))
 
         # ── Poignees ──────────────────────────────────────────────────────
         active = self._surface.active_corner()
@@ -3316,6 +3328,9 @@ class VideoSurface(QGraphicsView):
     # Emis a CHAQUE pose de reglage, d'ou qu'elle vienne : la fenetre de sortie
     # s'en sert pour recomposer la luminosite dans son calque.
     settings_applied = Signal()
+    # Mire allumee / eteinte : la fenetre de sortie bascule sur la page video
+    # quand elle etait au noir, sinon la grille serait invisible.
+    adjust_mode_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3330,6 +3345,20 @@ class VideoSurface(QGraphicsView):
 
         self.item = QGraphicsVideoItem()
         self._scene.addItem(self.item)
+
+        # Image fixe (photo de la playlist, image accrochee a un son). Elle vit
+        # DANS la scene, a cote de la video, pour subir exactement le meme
+        # cadrage / etirement / 4 coins / cadre noir / mire. Avant, les images
+        # passaient par un simple QLabel sur une autre page : le reglage de la
+        # dalle les ignorait completement (« reglage vs resultat », 07/12/2026).
+        self._still = QGraphicsPixmapItem()
+        self._still.setTransformationMode(Qt.SmoothTransformation)
+        self._still.setVisible(False)
+        self._scene.addItem(self._still)
+        self._still_on = False
+        # Vide (ni video ni image) : la mire se regle sur fond noir quand rien
+        # ne joue.
+        self._blank = False
 
         # Le calque couvre TOUTE la vue, bandes noires comprises : une coupure
         # doit noircir la surface entière, pas seulement la zone d'image.
@@ -3361,6 +3390,44 @@ class VideoSurface(QGraphicsView):
 
     def videoSink(self):
         return self.item.videoSink()
+
+    # ── Image fixe / surface vide ─────────────────────────────────────────
+    # Plafond de l'image gardee en memoire : une photo 6000 px repeinte avec
+    # une homographie a chaque flash du calque d'effet coute cher pour rien.
+    _STILL_MAX = QSize(3840, 2160)
+
+    def set_still(self, pixmap):
+        """Affiche une image fixe a la place de la video (None = retour video)."""
+        if pixmap is None or pixmap.isNull():
+            self._still_on = False
+            self._still.setPixmap(QPixmap())
+        else:
+            if (pixmap.width() > self._STILL_MAX.width()
+                    or pixmap.height() > self._STILL_MAX.height()):
+                pixmap = pixmap.scaled(self._STILL_MAX, Qt.KeepAspectRatio,
+                                       Qt.SmoothTransformation)
+            self._still.setPixmap(pixmap)
+            self._still_on = True
+        self._apply_media_visibility()
+        self._relayout()
+
+    def has_still(self):
+        return self._still_on
+
+    def set_blank(self, on):
+        """Masque video et image (fond noir), sans rien oublier de l'une ni l'autre."""
+        self._blank = bool(on)
+        self._apply_media_visibility()
+
+    def _apply_media_visibility(self):
+        self.item.setVisible(not self._blank and not self._still_on)
+        self._still.setVisible(not self._blank and self._still_on)
+
+    def _media_size(self):
+        """Taille native du media affiche (image fixe ou video)."""
+        if self._still_on:
+            return QSizeF(self._still.pixmap().size())
+        return self.item.nativeSize()
 
     def fx_color(self):
         return QColor(self._fx_color)
@@ -3400,7 +3467,7 @@ class VideoSurface(QGraphicsView):
         h = max(1, self.viewport().height())
         g = self._geom
 
-        native = self.item.nativeSize()
+        native = self._media_size()
         has_native = (native.isValid() and native.width() > 0
                       and native.height() > 0)
 
@@ -3441,19 +3508,47 @@ class VideoSurface(QGraphicsView):
         g = self._geom
         self.item.setSize(QSizeF(iw, ih))
 
-        if not g.has_warp():
-            # Chemin rapide : pas d'homographie à payer (0,32 ms/frame en 1080p
-            # contre 4,43 ms avec).
+        t = self._warp_transform(x, y, iw, ih, w, h)
+        if t is None:
+            # Chemin rapide (pas d'homographie a payer : 0,32 ms/frame en
+            # 1080p contre 4,43 ms avec), et repli d'un quadrilatere
+            # inutilisable - signale par `warp_ok()` dans le panneau et sur la
+            # mire, plus jamais en silence.
             self.item.setTransform(QTransform())
             self.item.setPos(QPointF(x, y))
-            self._update_frame(w, h, iw, ih, lambda poly: poly.translated(x, y))
-            return
+            view_t = QTransform.fromTranslate(x, y)
+            to_view = lambda poly: poly.translated(x, y)
+        else:
+            # Avec warp, l'item est pose a l'origine et TOUT passe par la
+            # transformation : ses coordonnees locales valent alors celles de
+            # la scene.
+            self.item.setPos(QPointF(0, 0))
+            self.item.setTransform(t)
+            view_t = t
+            to_view = t.map
+        self._place_still(iw, ih, view_t)
+        self._update_frame(w, h, iw, ih, to_view)
 
-        # Avec warp, l'item est posé à l'origine et TOUT passe par la
-        # transformation : ses coordonnées locales valent alors celles de la
-        # scène, ce qui rend le quadrilatère de destination directement
-        # exprimable en pixels de vue.
-        self.item.setPos(QPointF(0, 0))
+    def _place_still(self, iw, ih, view_t):
+        """Pose l'image fixe sur le meme rectangle (iw x ih) que la video."""
+        pm = self._still.pixmap()
+        if pm.isNull() or pm.width() <= 0 or pm.height() <= 0:
+            return
+        self._still.setPos(QPointF(0, 0))
+        self._still.setTransform(
+            QTransform.fromScale(iw / pm.width(), ih / pm.height()) * view_t)
+
+    def _warp_transform(self, x, y, iw, ih, w, h):
+        """Homographie image → vue, ou None (pas de warp OU quadrilatere invalide).
+
+        Deux cas invalides, un seul repli :
+          · surface nulle ou coins alignes → `quadToQuad` rend False ;
+          · coins CROISES (noeud papillon) → il rend True et une image en
+            vrac, retournee sur elle-meme. D'ou le test de convexite AVANT.
+        """
+        g = self._geom
+        if not g.has_warp():
+            return None
         src = QPolygonF([QPointF(0, 0), QPointF(iw, 0),
                          QPointF(iw, ih), QPointF(0, ih)])
         base = [(x, y), (x + iw, y), (x + iw, y + ih), (x, y + ih)]
@@ -3462,18 +3557,17 @@ class VideoSurface(QGraphicsView):
                          for i, (px, py) in enumerate(base)])
         t = QTransform()
         if _quad_is_convex(dst) and QTransform.quadToQuad(src, dst, t):
-            self.item.setTransform(t)
-            self._update_frame(w, h, iw, ih, t.map)
-        else:
-            # Quadrilatère inutilisable. Deux cas, un seul repli :
-            #   · surface nulle ou coins alignés → `quadToQuad` rend False ;
-            #   · coins CROISÉS (nœud papillon) → il rend True et une image en
-            #     vrac, retournée sur elle-même. D'où le test de convexité
-            #     AVANT : sans lui, un coin tiré trop loin donnait une sortie
-            #     illisible en plein show, sans le moindre message.
-            self.item.setTransform(QTransform())
-            self.item.setPos(QPointF(x, y))
-            self._update_frame(w, h, iw, ih, lambda poly: poly.translated(x, y))
+            return t
+        return None
+
+    def warp_ok(self):
+        """Faux si les 4 coins forment un quadrilatere que la sortie ignore."""
+        if not self._geom.has_warp():
+            return True
+        w = max(1, self.viewport().width())
+        h = max(1, self.viewport().height())
+        x, y, iw, ih = self._base_rect()
+        return self._warp_transform(x, y, iw, ih, w, h) is not None
 
     def _update_frame(self, w, h, iw, ih, to_view):
         """Pose le cadre noir : masque tout sauf image retrecie ∩ dalle retrecie.
@@ -3543,6 +3637,7 @@ class VideoSurface(QGraphicsView):
             self._drag_corner = None
             self.setFocusPolicy(Qt.NoFocus)
         self.viewport().update()
+        self.adjust_mode_changed.emit(self._adjust_item is not None)
 
     def _refresh_adjust(self):
         if self._adjust_item is not None:
@@ -3935,8 +4030,9 @@ class _GeometryCanvas(QWidget):
             p.fillPath(t.map(mask), QBrush(QColor(110, 110, 110), Qt.BDiagPattern))
             p.restore()
 
+        bad = not self._s.warp_ok()
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(0, 212, 255, 230), 2))
+        p.setPen(QPen(QColor(255, 60, 60, 240) if bad else QColor(0, 212, 255, 230), 2))
         p.drawPolygon(quad)
 
         # Dalle par-dessus : on voit ce qui deborde, donc ce qui est rogne.
@@ -3961,6 +4057,14 @@ class _GeometryCanvas(QWidget):
         for pt in mids:
             c = t.map(pt)
             p.drawRect(QRectF(c.x() - 4.5, c.y() - 4.5, 9, 9))
+        if bad:
+            fw = QFont(); fw.setPixelSize(12); fw.setBold(True)
+            p.setFont(fw)
+            band = QRectF(0, self.height() - 44, self.width(), 44)
+            p.fillRect(band, QColor(60, 0, 0, 220))
+            p.setPen(QColor(255, 120, 120))
+            p.drawText(band.adjusted(8, 2, -8, -2), Qt.AlignCenter | Qt.TextWordWrap,
+                       tr("vg_warp_invalid"))
         p.end()
 
 
@@ -4433,6 +4537,10 @@ class VideoOutputWindow(QWidget):
         if isinstance(self.video_widget, VideoSurface):
             self.video_widget.settings_applied.connect(
                 lambda: self.set_fx_overlay(self._fx_color))
+            self.video_widget.adjust_mode_changed.connect(self._on_adjust_mode)
+        # Vrai quand la page video est affichee VIDE (rien ne joue) pour que
+        # la mire de reglage reste visible a la place de l'ecran noir.
+        self._adjust_blank = False
 
         # Watermark overlay (licence)
         self._watermark = None
@@ -4529,22 +4637,63 @@ class VideoOutputWindow(QWidget):
             self._watermark.setGeometry(x, y, wm_size.width(), wm_size.height())
             self._watermark.raise_()
 
+    def _surface(self):
+        vw = self.video_widget
+        return vw if isinstance(vw, VideoSurface) else None
+
+    def _set_adjust_blank(self, on):
+        surf = self._surface()
+        self._adjust_blank = bool(on and surf is not None)
+        if surf is not None:
+            surf.set_blank(self._adjust_blank)
+
+    def _on_adjust_mode(self, on):
+        """Mire allumee sortie au noir : page video vide, pour voir la grille."""
+        if on and self.stack.currentIndex() == self.PAGE_BLACK:
+            self._set_adjust_blank(True)
+            self.stack.setCurrentIndex(self.PAGE_VIDEO)
+        elif not on and self._adjust_blank:
+            self._set_adjust_blank(False)
+            self.stack.setCurrentIndex(self.PAGE_BLACK)
+
     def show_black(self):
         """Affiche un ecran noir"""
+        surf = self._surface()
+        if surf is not None and surf.adjust_mode():
+            # Reglage en cours : noir, mais avec la mire par-dessus.
+            self._set_adjust_blank(True)
+            self.stack.setCurrentIndex(self.PAGE_VIDEO)
+            return
+        self._set_adjust_blank(False)
         self.stack.setCurrentIndex(self.PAGE_BLACK)
 
     def show_video(self):
         """Affiche la video"""
+        self._set_adjust_blank(False)
+        surf = self._surface()
+        if surf is not None:
+            surf.set_still(None)
         self.stack.setCurrentIndex(self.PAGE_VIDEO)
 
     def show_image(self, pixmap):
-        """Affiche une image"""
+        """Affiche une image.
+
+        Sur la surface video quand elle existe : l'image suit alors le reglage
+        de la dalle (cadrage, coins, cadre, mire), comme une video.
+        """
+        self._set_adjust_blank(False)
+        surf = self._surface()
+        if surf is not None:
+            surf.set_still(pixmap)
+            self.stack.setCurrentIndex(self.PAGE_VIDEO)
+            return
         scaled = pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         self.image_label.setPixmap(scaled)
         self.stack.setCurrentIndex(self.PAGE_IMAGE)
 
     def show_web(self, view):
         """Affiche une page web vivante (la vue est ADOPTÉE si besoin)."""
+        self._set_adjust_blank(False)
         if self.web_host.indexOf(view) < 0:
             self.web_host.addWidget(view)
         self.web_host.setCurrentWidget(view)
@@ -5847,6 +5996,8 @@ class MainWindow(QMainWindow):
         self.rec_view_row_scale = 0.75
         self.rec_view_projectors = True
         self.rec_view_hidden_rows = []
+        # Groupes repliés dans le REC (None = jamais réglé : les gros groupes partent repliés)
+        self.rec_view_folded_groups = None
         # Les 4 cartouches du panneau AKAI (menu Affichage) : masquées par
         # défaut, la plupart des shows n'en ont pas l'usage. Le choix est
         # mémorisé dans la config AKAI : qui les a affichées les retrouve.
@@ -5916,6 +6067,9 @@ class MainWindow(QMainWindow):
         self.schedule_enabled  = False
         self.schedule_time     = "20:00"   # "HH:MM", heure locale - chaque jour
         self.schedule_autostart = True     # False : décompte seul, rien ne part
+        # Jours actifs, numérotation Qt (1 = lundi … 7 = dimanche). Tous par
+        # défaut : un show sans la clé `days` part chaque jour, comme avant.
+        self.schedule_days = list(self._SCHEDULE_ALL_DAYS)
         self._schedule_timer      = None
         self._schedule_fired_date = None   # "YYYY-MM-DD" de la derniere salve
 
@@ -5974,6 +6128,9 @@ class MainWindow(QMainWindow):
         self.seq.table.cellDoubleClicked.connect(self.seq.play_row)
         self.seq.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self._autosave_lbl = self.seq.autosave_lbl   # référence pour _autosave()
+        # MyStrow Light : la liaison enregistre les titres REC pour le show
+        # préparé dès leur 1re lecture complète, même sans session ouverte.
+        QTimer.singleShot(5000, self._get_crowd_link)
 
         # Transport
         self.transport = self.create_transport_panel()
@@ -6379,8 +6536,8 @@ class MainWindow(QMainWindow):
         # ── Bloc « Le logiciel » ──────────────────────────────────────
         about_menu.addAction(tr("menu_about_updates"), self.show_about)
         about_menu.addAction(tr("menu_whats_new"), self._open_whats_new)
-        if get_language() == "fr":
-            about_menu.addAction(tr("mw_menu_tutorials"), self._show_tutorials_dialog)
+        about_menu.addAction(tr("mw_menu_tutorials"), self._open_tutorials)
+        about_menu.addAction(tr("mw_menu_manual"), lambda: self._open_site_page("aide"))
         about_menu.addAction(tr("mw_menu_hardware"), self.show_gear)
 
         # ── Bloc « Mon compte » ───────────────────────────────────────
@@ -9425,6 +9582,7 @@ class MainWindow(QMainWindow):
 
         btn.setStyleSheet(f"QPushButton {{ background: {color.name()}; border: 2px solid {color.lighter(130).name()}; border-radius: 4px; }}")
         self.active_pads[col_idx] = btn
+        self._send_color_column_leds(col_idx, btn)
 
         # Appliquer la couleur seulement si le fader de cette colonne est leve
         fader_value = self.faders[col_idx].value if col_idx in self.faders else 0
@@ -9450,6 +9608,25 @@ class MainWindow(QMainWindow):
 
         # Envoi DMX immediat sans attendre le prochain tick
         self.send_dmx_update()
+
+    def _send_color_column_leds(self, col_idx, active_btn):
+        """Retour LED d'une colonne couleur : pad actif plein, les autres atténués.
+
+        Appelé depuis `activate_pad`, donc quelle que soit l'origine de l'appui
+        (pad physique, clic souris à l'écran, tablette). Avant, seul le chemin
+        MIDI (`on_midi_pad`) le faisait : un clic à l'écran ne rallumait pas
+        l'APC. Sans contrôleur branché, set_pad_led notifie quand même la tablette."""
+        midi = getattr(self, "midi_handler", None)
+        if not midi:
+            return
+        for r in range(8):
+            pad = self.pads.get((r, col_idx))
+            if not pad:
+                continue
+            velocity = rgb_to_akai_velocity(pad.property("base_color"))
+            bri = (self.akai_active_brightness if pad is active_btn
+                   else self.akai_inactive_brightness)
+            midi.set_pad_led(r, col_idx, velocity, brightness_percent=bri)
 
     # Slots génériques de roue de couleurs (repli quand la fixture n'a pas de
     # color_wheel_slots OFL) - mêmes valeurs que le menu du plan de feu (parité).
@@ -17400,7 +17577,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, '_live_beat_state'):
             self._live_beat_state = {'beat_idx': -1, 'flash_until': 0,
                                      'strobe_until': 0, 'gobo_idx': 0}
-        pos   = self.live_engine._elapsed_ms
+        pos   = self.live_engine.show_ms
         bs    = self._live_beat_state
         panel = self.seq.live_panel
 
@@ -17672,7 +17849,7 @@ class MainWindow(QMainWindow):
                     p.level = int(p.level * cap / 100)
 
         # ── Cycling couleur depuis le pool COULEURS ───────────────────────────
-        position = self.live_engine._elapsed_ms
+        position = self.live_engine.show_ms
         _col_pool = self.seq.live_panel.color_tile_pool
         if len(_col_pool) > 1:
             if not hasattr(self, '_ambiance_color_switch'):
@@ -17764,15 +17941,14 @@ class MainWindow(QMainWindow):
                     _n_g2   = max(2, int(2 + (self.seq.live_panel.gobo_duration / 100.0) * 30))
                     _gsw_a['switch_at'] = position + int(_n_g2 * 60000.0 / _bpm_g2)
             # Appliquer le gobo actif sur les lyres
+            # Tuile -> gobo de la VRAIE roue de chaque lyre (meme forme, sinon
+            # meme nom, sinon meme position) : cf. `core.live_gobo_dmx`.
             _gslot_a = self.seq.live_panel.current_gobo
+            _gref_a = live_gobo_reference(self.projectors)
             for p in self.projectors:
                 if getattr(p, 'fixture_type', '') not in ("Moving Head", "Laser"):
                     continue
-                slots = getattr(p, 'gobo_wheel_slots', [])
-                if slots and _gslot_a < len(slots):
-                    p.gobo = slots[_gslot_a].get('dmx', 0)
-                else:
-                    p.gobo = gobo_slot_dmx(_gslot_a)
+                p.gobo = live_gobo_dmx(p, _gslot_a, _gref_a)
                 if self.seq.live_panel.gobo_rotation:
                     p.gobo_rotation = max(1, int(self.seq.live_panel.gobo_rot_speed * 2.55))
                 else:
@@ -17984,7 +18160,7 @@ class MainWindow(QMainWindow):
             # Même condition que le moteur : l'Ambiance n'a pas de spécial.
             if self.seq.live_mode_active and not self._live_special_actif():
                 self._apply_live_sequences(
-                    state.get('_ia_position', self.live_engine._elapsed_ms))
+                    state.get('_ia_position', self.live_engine.show_ms))
         except Exception as e:
             # Slot appelé via un signal émis depuis le thread audio du moteur
             # LIVE : une exception non rattrapée ici fait crasher tout MyStrow
@@ -18060,7 +18236,7 @@ class MainWindow(QMainWindow):
         _special_fx = getattr(self._fx_src, 'active_special', None)
         if _special_fx and ia_mode_check != 'ambiance':
             _nerv_sp = self._fx_src.nervosity / 100.0
-            _pos_sp  = state.get('_ia_position', self.live_engine._elapsed_ms)
+            _pos_sp  = state.get('_ia_position', self.live_engine.show_ms)
             _sms_sp  = max(18, int(40 - _nerv_sp * 14))
             # Vitesse demandée au canal Strobe matériel. Reste à 0 pour les
             # effets spéciaux qui ne strobent pas (blanc fixe, passage), ce qui
@@ -18208,7 +18384,7 @@ class MainWindow(QMainWindow):
         else:
             self._silence_fade_start = None
         nerv      = self._fx_src.nervosity
-        position  = state.get('_ia_position', self.live_engine._elapsed_ms)
+        position  = state.get('_ia_position', self.live_engine.show_ms)
         now_ts    = _time.monotonic()
 
         # Filtres depuis les paramètres Live
@@ -18574,6 +18750,11 @@ class MainWindow(QMainWindow):
                            and _eff_ok('strobe'))
         _beat_gobo_on   = self._fx_src.is_tile_active('gobo') and _eff_ok('gobo')
         _beat_gobo_idx  = bs['gobo_idx']
+        # Meme regle que les tuiles : on parcourt la roue de reference, et
+        # chaque lyre traduit vers SA roue (`core.live_gobo_dmx`).
+        _gref = live_gobo_reference(self.projectors)
+        if _gref:
+            _beat_gobo_idx %= len(_gref)
 
         # ── Flash intelligent (occasionnel, décroissant sur 140 ms, teinté) ─
         _smart_flash_until = bs.get('smart_flash_until', 0)
@@ -18869,11 +19050,7 @@ class MainWindow(QMainWindow):
                                      int(p_color.blue()*f))
                 # Changement de gobo sur beat
                 if _beat_gobo_on:
-                    slots = getattr(p, 'gobo_wheel_slots', [])
-                    if slots:
-                        p.gobo = slots[_beat_gobo_idx % len(slots)].get('dmx', 0)
-                    else:
-                        p.gobo = gobo_slot_dmx(_beat_gobo_idx % GOBO_SLOT_COUNT)
+                    p.gobo = live_gobo_dmx(p, _beat_gobo_idx, _gref)
                 elif hasattr(self._fx_src, 'current_gobo'):
                     # Gobo depuis l'onglet GOBO (pool + cycle)
                     _gobo_pool = self._fx_src.gobo_pool
@@ -18902,12 +19079,7 @@ class MainWindow(QMainWindow):
                         if hasattr(self, '_live_gobo_switch'):
                             del self._live_gobo_switch
 
-                    _gslot = self._fx_src.current_gobo
-                    slots = getattr(p, 'gobo_wheel_slots', [])
-                    if slots and _gslot < len(slots):
-                        p.gobo = slots[_gslot].get('dmx', 0)
-                    else:
-                        p.gobo = gobo_slot_dmx(_gslot)
+                    p.gobo = live_gobo_dmx(p, self._fx_src.current_gobo, _gref)
                     # Rotation gobo
                     if self._fx_src.gobo_rotation:
                         _rot_spd = self._fx_src.gobo_rot_speed
@@ -19437,23 +19609,9 @@ class MainWindow(QMainWindow):
             if col < len(self._fader_map):
                 slot = self._fader_map[col]
                 if slot["type"] == "group":
-                    # Pads couleur standard
-                    for r in range(8):
-                        if r != row:
-                            other_pad = self.pads.get((r, col))
-                            if other_pad:
-                                other_color = other_pad.property("base_color")
-                                other_velocity = rgb_to_akai_velocity(other_color)
-                                self.midi_handler.set_pad_led(r, col, other_velocity, brightness_percent=self.akai_inactive_brightness)
-
+                    # Pads couleur standard - le retour LED (pad actif + autres
+                    # atténués, tablette comprise) est fait par activate_pad.
                     self._on_color_pad_pressed(pad, col)
-                    # Pas de garde midi_out (les autres pads n'en ont pas) : sans
-                    # AKAI branché, la tablette recevait le « inactif » des autres
-                    # pads mais jamais le « actif » du pad appuyé → colonne entière
-                    # sombre, pad appuyé compris.
-                    base_color = pad.property("base_color")
-                    velocity = rgb_to_akai_velocity(base_color)
-                    self.midi_handler.set_pad_led(row, col, velocity, brightness_percent=self.akai_active_brightness)
                 elif slot["type"] == "fx":
                     # Pads FX - toggle l'effet mappé sur ce pad
                     fx_col = slot.get("fx_col", 0)
@@ -19557,6 +19715,7 @@ class MainWindow(QMainWindow):
         # Un show neuf ne part pas tout seul à l'heure du show précédent.
         self.schedule_enabled = False
         self.schedule_autostart = True
+        self.schedule_days = list(self._SCHEDULE_ALL_DAYS)
         self._schedule_fired_date = None
         self._arm_schedule()
         self.setWindowTitle(APP_NAME)
@@ -20196,10 +20355,24 @@ class MainWindow(QMainWindow):
     # tant que l'app tourne (`_prevent_sleep`, appelé au démarrage).
     # ──────────────────────────────────────────────────────────────────────
 
-    # Le départ vaut pour CHAQUE JOUR : c'est le seul comportement, il n'y a
-    # rien à décocher. Une occurrence manquée est perdue - pas de rattrapage,
-    # un show ne part pas avec vingt minutes de retard sur son horaire.
+    # Le départ est RÉCURRENT : chaque jour coché (tous par défaut), jamais
+    # « une seule fois ». Une occurrence manquée est perdue - pas de
+    # rattrapage, un show ne part pas avec vingt minutes de retard.
     _SCHEDULE_WINDOW_S = 60     # simple garde anti-freeze autour de l'heure
+    _SCHEDULE_ALL_DAYS = (1, 2, 3, 4, 5, 6, 7)   # QDate.dayOfWeek : 1 = lundi
+
+    @classmethod
+    def _clean_schedule_days(cls, raw):
+        """Liste de jours lue d'un .tui → jours valides triés ; vide ou
+        illisible ⇒ tous les jours (jamais un départ armé qui ne part jamais)."""
+        try:
+            days = sorted({int(d) for d in raw if 1 <= int(d) <= 7})
+        except (TypeError, ValueError):
+            days = []
+        return days or list(cls._SCHEDULE_ALL_DAYS)
+
+    def _schedule_day_ok(self, qdate) -> bool:
+        return qdate.dayOfWeek() in (self.schedule_days or self._SCHEDULE_ALL_DAYS)
 
     def _schedule_target_today(self):
         """QDateTime du départ programmé pour AUJOURD'HUI, ou None si l'heure
@@ -20216,22 +20389,30 @@ class MainWindow(QMainWindow):
             "enabled":   bool(self.schedule_enabled),
             "time":      str(self.schedule_time or "20:00"),
             "autostart": bool(self.schedule_autostart),
+            "days":      self._clean_schedule_days(self.schedule_days),
         }
 
     def _schedule_next_departure(self):
         """QDateTime du prochain départ (décompte de la barre), ou None si
-        rien n'est programmé. L'occurrence du jour une fois passée ou
-        consommée, le prochain départ est demain à la même heure."""
+        rien n'est programmé. Aujourd'hui si le jour est coché et l'heure pas
+        encore passée/consommée, sinon le prochain jour coché."""
         if not self.schedule_enabled:
             return None
         target = self._schedule_target_today()
         if target is None:
             return None
         from PySide6.QtCore import QDate, QDateTime
-        if (self._schedule_fired_date == QDate.currentDate().toString("yyyy-MM-dd")
-                or target.secsTo(QDateTime.currentDateTime()) > 0):
-            return target.addDays(1)
-        return target
+        today_open = (
+            self._schedule_day_ok(target.date())
+            and self._schedule_fired_date != QDate.currentDate().toString("yyyy-MM-dd")
+            and target.secsTo(QDateTime.currentDateTime()) <= 0)
+        if today_open:
+            return target
+        for n in range(1, 8):
+            cand = target.addDays(n)
+            if self._schedule_day_ok(cand.date()):
+                return cand
+        return None
 
     def _clock_schedule_info(self):
         """Ce que l'horloge de la barre affiche (décompte + infobulle)."""
@@ -20285,9 +20466,25 @@ class MainWindow(QMainWindow):
         if act is None:
             return
         if self.schedule_enabled:
-            act.setText(f"⏰  {tr('menu_schedule_on', t=self.schedule_time)}")
+            act.setText(f"⏰  {tr('menu_schedule_on', t=self._schedule_label())}")
         else:
             act.setText(f"⏰  {tr('menu_schedule')}")
+
+    def _schedule_day_names(self, days, fmt=None):
+        """Noms courts des jours dans la langue de l'app (QLocale : pas de
+        clé i18n à maintenir pour 7 jours × 7 langues)."""
+        from PySide6.QtCore import QLocale
+        from i18n import get_language
+        loc = QLocale(get_language() or "fr")
+        fmt = fmt if fmt is not None else QLocale.ShortFormat
+        return [loc.dayName(d, fmt).rstrip(".") for d in days]
+
+    def _schedule_label(self) -> str:
+        """« 20:00 » si tous les jours, « 20:00 (ven., sam.) » sinon."""
+        days = self._clean_schedule_days(self.schedule_days)
+        if len(days) == 7:
+            return self.schedule_time
+        return f"{self.schedule_time} ({', '.join(self._schedule_day_names(days))})"
 
     def _schedule_tick(self):
         # Timer protégé : une exception ici tuerait le tick à la première
@@ -20304,6 +20501,8 @@ class MainWindow(QMainWindow):
         target = self._schedule_target_today()
         if target is None:
             return
+        if not self._schedule_day_ok(target.date()):
+            return                      # jour non coché
         late = target.secsTo(QDateTime.currentDateTime())
         if late < 0:
             return                      # pas encore l'heure
@@ -20355,6 +20554,9 @@ class MainWindow(QMainWindow):
             self.schedule_time    = str(sc.get("time", "20:00"))
             # Absent = show v8 d'avant le décompte seul : il lançait toujours.
             self.schedule_autostart = bool(sc.get("autostart", True))
+            # Absent = show d'avant les jours : il partait chaque jour.
+            self.schedule_days = self._clean_schedule_days(
+                sc.get("days", self._SCHEDULE_ALL_DAYS))
         else:
             # Un .tui antérieur à la v8 n'a pas la clé. Désarmer : garder
             # l'heure du show précédent la ferait partir sur un show qui ne la
@@ -20411,6 +20613,44 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         lay.addLayout(row)
 
+        # Jours : 7 boutons bascule, du lundi au dimanche. Le dernier coché ne
+        # se décoche pas (un départ sans aucun jour ne partirait jamais).
+        days_row = QHBoxLayout()
+        days_row.setSpacing(4)
+        days_row.addWidget(QLabel(tr("sched_days")))
+        cur_days = set(self._clean_schedule_days(self.schedule_days))
+        day_btns = {}
+        from PySide6.QtCore import QLocale
+        _full = self._schedule_day_names(self._SCHEDULE_ALL_DAYS, QLocale.LongFormat)
+        for d, name in zip(self._SCHEDULE_ALL_DAYS,
+                           self._schedule_day_names(self._SCHEDULE_ALL_DAYS)):
+            b = QPushButton(name[:3].capitalize())
+            b.setCheckable(True)
+            b.setChecked(d in cur_days)
+            b.setToolTip(_full[d - 1])
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedSize(42, 30)
+            b.setStyleSheet(
+                "QPushButton { background:#1b1b1b; color:#777; border:1px solid #333;"
+                " border-radius:5px; padding:0; font-size:11px; }"
+                "QPushButton:hover { border-color:#00d4ff; }"
+                "QPushButton:checked { background:#00d4ff; color:#000;"
+                " border-color:#00d4ff; font-weight:bold; }")
+            day_btns[d] = b
+            days_row.addWidget(b)
+        days_row.addStretch(1)
+
+        def _keep_one(on, btn):
+            if not on and not any(x.isChecked() for x in day_btns.values()):
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+                return
+            cb_on.setChecked(True)      # toucher un jour = vouloir le départ
+        for b in day_btns.values():
+            b.toggled.connect(lambda on, btn=b: _keep_one(on, btn))
+        lay.addLayout(days_row)
+
         # Lancer ou non : décochée, l'heure ne sert qu'au décompte de la barre.
         cb_auto = QCheckBox(tr("sched_enable"))
         cb_auto.setChecked(bool(self.schedule_autostart))
@@ -20447,12 +20687,14 @@ class MainWindow(QMainWindow):
         self.schedule_enabled = cb_on.isChecked()
         self.schedule_time    = te.time().toString("HH:mm")
         self.schedule_autostart = cb_auto.isChecked()
+        self.schedule_days = self._clean_schedule_days(
+            [d for d, b in day_btns.items() if b.isChecked()])
         self._schedule_fired_date = None
         self._arm_schedule(consume_today=True)
         self.seq.is_dirty = True
         if self.schedule_enabled:
             key = "sched_log_armed" if self.schedule_autostart else "sched_log_countdown_armed"
-            self._log_message(tr(key, t=self.schedule_time), "success")
+            self._log_message(tr(key, t=self._schedule_label()), "success")
         else:
             self._log_message(tr("sched_log_off"), "info")
 
@@ -20568,6 +20810,8 @@ class MainWindow(QMainWindow):
             "rec_view_row_scale": float(getattr(self, 'rec_view_row_scale', 1.0) or 1.0),
             "rec_view_projectors": bool(getattr(self, 'rec_view_projectors', True)),
             "rec_view_hidden_rows": list(getattr(self, 'rec_view_hidden_rows', []) or []),
+            "rec_view_folded_groups": (None if getattr(self, 'rec_view_folded_groups', None) is None
+                                       else list(self.rec_view_folded_groups)),
             "pinned_controller": getattr(self.midi_handler, 'pinned_id', None),
             # Cartouches visibles (menu Affichage)
             "view_cartouches": bool(getattr(self, 'view_cartouches', False)),
@@ -20753,6 +20997,8 @@ class MainWindow(QMainWindow):
             self.rec_view_pdf = bool(config.get("rec_view_pdf", True))
         if "rec_view_projectors" in config:
             self.rec_view_projectors = bool(config.get("rec_view_projectors", True))
+        _fg = config.get("rec_view_folded_groups")
+        self.rec_view_folded_groups = [str(x) for x in _fg] if isinstance(_fg, list) else None
         if "rec_view_hidden_rows" in config:
             _hr = config.get("rec_view_hidden_rows") or []
             self.rec_view_hidden_rows = [str(x) for x in _hr] if isinstance(_hr, list) else []
@@ -21633,9 +21879,11 @@ class MainWindow(QMainWindow):
                                        QTextEdit, QFrame)
         from i18n import get_language
 
-        FORMSPREE_FR = "https://formspree.io/f/xkopngjp"
-        FORMSPREE_EN = "https://formspree.io/f/xdkooqka"
-        endpoint = FORMSPREE_EN if get_language() == "en" else FORMSPREE_FR
+        # UN seul formulaire pour toutes les langues. L'ancien formulaire
+        # anglais (xdkooqka) n'existe plus chez Formspree (404 « Form not
+        # found », constaté le 02/12/2026) : toutes les idées envoyées en
+        # anglais se perdaient. La langue part dans le message.
+        endpoint = "https://formspree.io/f/xkopngjp"
 
         dlg = QDialog(self)
         dlg.setWindowTitle(tr("idea_title"))
@@ -21788,6 +22036,7 @@ class MainWindow(QMainWindow):
                 "email": email,
                 "sujet": "Idée MyStrow",
                 "version": VERSION,
+                "langue": get_language(),
                 "message": message,
             }).encode()
 
@@ -22010,14 +22259,17 @@ class MainWindow(QMainWindow):
 
     # ── MyStrow Light : téléphones du public ──────────────────────────────────
 
-    def _open_crowd_dialog(self):
-        # Création paresseuse, comme OBS : rien n'est chargé tant que personne
-        # n'ouvre le menu. La session survit à la fermeture de la fenêtre.
+    def _get_crowd_link(self):
+        # Créée 5 s après le lancement (cf. __init__) : elle enregistre les
+        # titres REC du show préparé. La session survit à la fermeture de la fenêtre.
         if getattr(self, '_crowd_link', None) is None:
             from crowd_link import CrowdLink
             self._crowd_link = CrowdLink(self)
+        return self._crowd_link
+
+    def _open_crowd_dialog(self):
         from crowd_link import CrowdDialog
-        CrowdDialog(self, self._crowd_link).exec()
+        CrowdDialog(self, self._get_crowd_link()).exec()
 
     def _start_obs_if_enabled(self):
         """Reconnecte la liaison OBS au démarrage si elle était active.
@@ -23342,9 +23594,20 @@ class MainWindow(QMainWindow):
         except Exception:
             QDesktopServices.openUrl(QUrl.fromLocalFile(log_dir))
 
-    def _show_tutorials_dialog(self):
-        from tutorials_dialog import TutorialsDialog
-        TutorialsDialog(self).exec()
+    def _open_tutorials(self):
+        """Appelé aussi par l'assistant (assistant_panel._WINDOWS["tutorials"])."""
+        self._open_site_page("blog")
+
+    def _open_site_page(self, page: str):
+        """Tutoriels (/blog) ou manuel (/aide) sur le site, dans la langue du logiciel.
+        Le site a FR (racine), EN, DE, ES, PT, IT ; le japonais tombe sur l'anglais.
+        utm_source=app : visites venues du logiciel repérables dans GA4."""
+        lang = get_language()
+        if lang not in ("fr", "en", "de", "es", "pt", "it"):
+            lang = "en"
+        prefix = "" if lang == "fr" else f"{lang}/"
+        QDesktopServices.openUrl(QUrl(
+            f"https://mystrow.fr/{prefix}{page}?utm_source=app&utm_medium=menu&utm_campaign={page}"))
 
     def _change_language(self, lang: str):
         set_language(lang)
@@ -25289,17 +25552,27 @@ class MainWindow(QMainWindow):
             tr("mwy_172")
         )
 
-        tg_lbl_row = QHBoxLayout()
-        tg_lbl_row.setSpacing(8)
+        # Patch DMX | Groupe | Univers | Type sur une seule ligne (03/12/2026) :
+        # le patch avait sa propre section, qui mangeait de la hauteur. Le
+        # nombre de canaux s'affiche sous l'adresse, centré.
+        tg_grid = QGridLayout()
+        tg_grid.setHorizontalSpacing(24)
+        tg_grid.setVerticalSpacing(4)
         lbl_type_title = QLabel(tr("mw_type"))
         lbl_type_title.setStyleSheet("color:#555; font-size:11px; border:none; background:transparent;")
-        tg_lbl_row.addWidget(lbl_type_title, 1)
-        tg_lbl_row.addWidget(_col_header(tr("mwy_168"),  _TIP_GROUPE,  _GRP_W))
-        tg_lbl_row.addWidget(_col_header(tr("mwy_174"), _TIP_UNIVERS, _UNI_W))
-        fv.addLayout(tg_lbl_row)
+        lbl_patch_title = QLabel(tr("mwy_175"))
+        lbl_patch_title.setStyleSheet("color:#555; font-size:11px; border:none; background:transparent;")
+        tg_grid.addWidget(lbl_patch_title, 0, 0, Qt.AlignHCenter)
+        # Titres centrés, sans badge « ? » (03/12/2026) : l'aide passe en survol.
+        for _col, _txt, _tip in ((1, tr("mwy_168"), _TIP_GROUPE), (2, tr("mwy_174"), _TIP_UNIVERS)):
+            _h = QLabel(_txt)
+            _h.setToolTip(_tip)
+            _h.setStyleSheet("color:#555; font-size:11px; border:none; background:transparent;")
+            tg_grid.addWidget(_h, 0, _col, Qt.AlignHCenter)
+        tg_grid.addWidget(lbl_type_title, 0, 3)
+        tg_grid.setColumnStretch(3, 1)
+        fv.addLayout(tg_grid)
 
-        tg_row = QHBoxLayout()
-        tg_row.setSpacing(8)
         det_type_cb = ComboSansMolette()
         det_type_cb.setFixedHeight(38)
         for ft in FIXTURE_TYPES:
@@ -25326,21 +25599,21 @@ class MainWindow(QMainWindow):
         for _ui, _ul in enumerate(["U1", "U2", "U3", "U4"]):
             uni_cb_top.addItem(_ul, _ui)
 
-        tg_row.addWidget(det_type_cb, 1)
-        tg_row.addWidget(btn_group)
-        tg_row.addWidget(uni_cb_top)
-        fv.addLayout(tg_row)
+        det_type_cb.setMinimumWidth(120)
+        tg_grid.addWidget(btn_group, 1, 1, Qt.AlignHCenter)
+        tg_grid.addWidget(uni_cb_top, 1, 2, Qt.AlignHCenter)
+        tg_grid.addWidget(det_type_cb, 1, 3)
         det_group_cb = None  # remplacé par btn_group + menu
-        fv.addWidget(_hdiv())
 
         uni_cb = uni_cb_top   # alias - l'univers est maintenant dans la ligne Groupe/Type
 
-        fv.addWidget(_sec(tr("mwy_175")))
-
-        addr_row = QHBoxLayout()
-        addr_row.setSpacing(6)
+        addr_w = QWidget()
+        addr_w.setStyleSheet("background:transparent;")
+        addr_row = QHBoxLayout(addr_w)
+        addr_row.setContentsMargins(0, 0, 0, 0)
+        addr_row.setSpacing(4)
         btn_am = QPushButton("−")
-        btn_am.setFixedSize(36, 36)
+        btn_am.setFixedSize(34, 38)
         btn_am.setStyleSheet(
             "QPushButton { background:#141414; color:#555; border:1px solid #202020;"
             " border-radius:7px; font-size:19px; font-weight:bold; padding:0; }"
@@ -25348,20 +25621,20 @@ class MainWindow(QMainWindow):
         )
         addr_sb = QSpinBox()
         addr_sb.setRange(1, 512)
-        addr_sb.setFixedHeight(36)
+        addr_sb.setFixedHeight(38)
         addr_sb.setAlignment(Qt.AlignCenter)
-        addr_sb.setFixedWidth(72)
+        addr_sb.setFixedWidth(64)
         btn_ap = QPushButton("+")
-        btn_ap.setFixedSize(36, 36)
+        btn_ap.setFixedSize(34, 38)
         btn_ap.setStyleSheet(btn_am.styleSheet())
         lbl_addr_range = QLabel()
-        lbl_addr_range.setStyleSheet("color:#2a2a2a; font-size:12px; padding-left:6px; border:none;")
+        lbl_addr_range.setAlignment(Qt.AlignHCenter)
+        lbl_addr_range.setStyleSheet("color:#666; font-size:11px; border:none; background:transparent;")
         addr_row.addWidget(btn_am)
         addr_row.addWidget(addr_sb)
         addr_row.addWidget(btn_ap)
-        addr_row.addWidget(lbl_addr_range)
-        addr_row.addStretch()
-        fv.addLayout(addr_row)
+        tg_grid.addWidget(addr_w, 1, 0)
+        tg_grid.addWidget(lbl_addr_range, 2, 0, Qt.AlignHCenter)
         lbl_conflict_det = QLabel()
         lbl_conflict_det.setStyleSheet("color:#ff6644; font-size:11px; padding:2px 0; border:none;")
         lbl_conflict_det.setVisible(False)
@@ -25403,31 +25676,40 @@ class MainWindow(QMainWindow):
 
         pt_widget = PanTiltLimitWidget()
 
-        _PT_RST_SS = (
-            "QPushButton { background:#141414; color:#553333; border:1px solid #221515;"
-            " border-radius:6px; padding:4px 8px; font-size:10px; }"
-            "QPushButton:hover { color:#ff6644; border-color:#ff444455; background:#1a0d0d; }"
+        # 3 boutons identiques, sobres, icône + texte (03/12/2026) : avant,
+        # un rouge et deux bleus de tailles différentes, peu lisible.
+        _PT_BTN_SS = (
+            "QPushButton { background:#151515; color:#aaa; border:1px solid #262626;"
+            " border-radius:7px; padding:6px 10px; font-size:11px; text-align:left; }"
+            "QPushButton:hover { color:#00d4ff; border-color:#00d4ff55; background:#141c22; }"
+            "QPushButton:pressed { background:#0f1a20; }"
         )
-        _PT_APL_SS = (
-            "QPushButton { background:#0d1520; color:#4488bb; border:1px solid #1a2d40;"
-            " border-radius:6px; padding:5px 8px; font-size:10px; }"
-            "QPushButton:hover { color:#66aadd; border-color:#2a5070; background:#142030; }"
-        )
+        _PT_RST_SS = _PT_BTN_SS.replace(
+            "QPushButton:hover { color:#00d4ff; border-color:#00d4ff55; background:#141c22; }",
+            "QPushButton:hover { color:#ff6644; border-color:#ff664455; background:#1c1414; }")
         btn_pt_reset       = QPushButton(tr("mw_reset_m"))
-        btn_pt_apply_model = QPushButton(tr("mw_apply_model"))
-        btn_pt_apply_all   = QPushButton(tr("mw_apply_all_mh"))
-        btn_pt_reset.setStyleSheet(_PT_RST_SS)
-        btn_pt_apply_model.setStyleSheet(_PT_APL_SS)
-        btn_pt_apply_all.setStyleSheet(_PT_APL_SS)
-        btn_pt_reset.setFixedSize(160, 30)
-        btn_pt_apply_model.setFixedSize(160, 44)
-        btn_pt_apply_all.setFixedSize(160, 44)
+        btn_pt_apply_model = QPushButton("⧉   " + tr("mw_apply_model").replace(chr(10), chr(10) + "      "))
+        btn_pt_apply_all   = QPushButton("⇶   " + tr("mw_apply_all_mh").replace(chr(10), chr(10) + "      "))
+        for _b, _ss in ((btn_pt_reset, _PT_RST_SS), (btn_pt_apply_model, _PT_BTN_SS),
+                        (btn_pt_apply_all, _PT_BTN_SS)):
+            _b.setStyleSheet(_ss)
+            _b.setCursor(Qt.PointingHandCursor)
+            _b.setFixedSize(190, 44)
+        btn_pt_apply_model.setToolTip(tr("mw_apply_model").replace("\n", " "))
+        btn_pt_apply_all.setToolTip(tr("mw_apply_all_mh").replace("\n", " "))
+
+        def _pt_model_label(ref):
+            """« ⧉ Appliquer à toutes / « Nom du modèle » » sur 2 lignes."""
+            ref = ref if len(ref) <= 18 else ref[:17] + "…"
+            return "⧉   " + tr("mw_apply_model").split("\n")[0] + "\n      « " + ref + " »"
 
         pt_side_col = QVBoxLayout()
-        pt_side_col.setSpacing(6)
-        pt_side_col.addWidget(btn_pt_reset)
+        pt_side_col.setSpacing(8)
+        pt_side_col.addStretch()
         pt_side_col.addWidget(btn_pt_apply_model)
         pt_side_col.addWidget(btn_pt_apply_all)
+        pt_side_col.addSpacing(6)
+        pt_side_col.addWidget(btn_pt_reset)
         pt_side_col.addStretch()
 
         pt_main_row = QHBoxLayout()
@@ -26087,7 +26369,8 @@ class MainWindow(QMainWindow):
             adv_body.setVisible(opened)
 
         btn_adv.toggled.connect(_on_adv_toggled)
-        _on_adv_toggled(False)
+        btn_adv.setChecked(True)   # ouvert par défaut (03/12/2026)
+        _on_adv_toggled(True)
 
         fv.addWidget(adv_section)
 
@@ -27356,8 +27639,9 @@ class MainWindow(QMainWindow):
                 addr_sb.setValue(max_addr)
             addr_sb.blockSignals(False)
             end = addr_sb.value() + n - 1
-            lbl_addr_range.setText(tr("mw_f_ch_end", end=end, n=n, a0='x' if n > 1 else ''))
-            lbl_addr_range.setStyleSheet("color:#2a2a2a; font-size:12px; padding-left:6px; border:none;")
+            lbl_addr_range.setText(tr("mw_f_nch" if n > 1 else "mw_f_nch_1", n=n))
+            lbl_addr_range.setToolTip(f"CH {addr_sb.value()} → {end}")
+            lbl_addr_range.setStyleSheet("color:#666; font-size:11px; border:none; background:transparent;")
             _sync_dip(addr_sb.value())
         def _make_card(idx):
             fd    = fixture_data[idx]
@@ -27460,12 +27744,17 @@ class MainWindow(QMainWindow):
 
             _uni_n = fd.get('universe', 0) + 1
             chl = QLabel(f'<span style="color:#2a6670">U{_uni_n}</span>'
-                         f'<span style="color:#00d4ff">  ·  CH {fd["start_address"]}–{end_ch}</span>'
+                         f'<span style="color:#00d4ff"> - {fd["start_address"]}</span>'
                          if fd.get('manufacturer', '') not in ("MyStrow Light", "MyStrow Up")
-                         else f'<span style="color:#ffd600">📱 {tr("up_sans_adresse")}</span>')
+                         else '<span style="color:#555">—</span>')
             chl.setTextFormat(Qt.RichText)
             chl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             chl.setStyleSheet("font-size:11px; font-weight:bold; border:none; background:transparent;")
+            if fd.get('manufacturer', '') in ("MyStrow Light", "MyStrow Up"):
+                chl.setToolTip(tr("up_sans_adresse"))
+            else:
+                # « U1 - 132 » (03/12/2026) ; la plage complète reste en survol.
+                chl.setToolTip(f"CH {fd['start_address']} → {end_ch}")
             card._chlbl = chl
             hl.addWidget(chl)
 
@@ -27686,7 +27975,7 @@ class MainWindow(QMainWindow):
                 _sync_pt_laser(getattr(proj, 'fixture_type', '') == 'Laser')
                 _load_pt_ranges(proj)
                 _ref = fd.get('name') or fd.get('group', '')
-                btn_pt_apply_model.setText(f"« {_ref} »")
+                btn_pt_apply_model.setText(_pt_model_label(_ref))
 
         def _commit():
             idx = _sel[0]
@@ -27793,10 +28082,15 @@ class MainWindow(QMainWindow):
                 _s = _mxc["start"] if _mxc else fd['start_address']
                 card._chlbl.setText(
                     f'<span style="color:#2a6670">U{_u}</span>'
-                    f'<span style="color:#00d4ff">  ·  CH {_s}–{_e}</span>'
+                    f'<span style="color:#00d4ff"> - {_s}</span>'
                     if fd.get('manufacturer', '') not in ("MyStrow Light", "MyStrow Up")
-                    else f'<span style="color:#ffd600">📱 {tr("up_sans_adresse")}</span>'
+                    else '<span style="color:#555">—</span>'
                 )
+                if fd.get('manufacturer', '') not in ("MyStrow Light", "MyStrow Up"):
+                    card._chlbl.setToolTip(f"CH {_s} → {_e}")
+                card._chlbl.setToolTip(
+                    "" if fd.get('manufacturer', '') not in ("MyStrow Light", "MyStrow Up")
+                    else tr("up_sans_adresse"))
                 card._upd(True, idx in conflicts)
             lbl_det_name.setText(fd['name'])
             gc = _GC.get(fd['group'], "#888")
@@ -27850,7 +28144,7 @@ class MainWindow(QMainWindow):
                 _sync_pt_laser(det_type_cb.currentData() == 'Laser')
                 _load_pt_ranges(proj)
                 _ref = fixture_data[idx].get('name') or fixture_data[idx].get('group', '')
-                btn_pt_apply_model.setText(f"« {_ref} »")
+                btn_pt_apply_model.setText(_pt_model_label(_ref))
 
         det_type_cb.currentIndexChanged.connect(lambda _: _on_type_changed())
 
@@ -28890,6 +29184,15 @@ class MainWindow(QMainWindow):
                 p.universe = int(r["universe"])
                 if r.get("profile"):
                     p.dmx_profile = list(r["profile"])
+                # MVR : fabricant, noms des canaux et position du plan de feu
+                if r.get("manufacturer"):
+                    p.manufacturer = r["manufacturer"]
+                if r.get("channel_labels"):
+                    p.channel_labels = list(r["channel_labels"])
+                if r.get("canvas_x") is not None and r.get("canvas_y") is not None:
+                    p.canvas_x, p.canvas_y = r["canvas_x"], r["canvas_y"]
+                if r.get("fixture_height"):
+                    p.fixture_height = r["fixture_height"]
                 if r.get("fixture_type") in FX_MACHINE_TYPES:
                     p.fan_speed = 0
                 self.projectors.append(p)
@@ -31096,6 +31399,11 @@ class MainWindow(QMainWindow):
             self._plan3d.refresh(self.projectors)
         if hasattr(self, 'plan_de_feu'):
             self.plan_de_feu.refresh_target_btn()
+        # Roue de gobos retouchée (éditeur de roue) : les tuiles GOBO du LIVE
+        # affichent cette roue, elles doivent suivre.
+        _lp = getattr(getattr(self, 'seq', None), 'live_panel', None)
+        if _lp is not None and hasattr(_lp, '_update_gobo_tiles'):
+            _lp._update_gobo_tiles(self.projectors)
 
     # ── Une fixture <-> son dict de sauvegarde ────────────────────────────────
     # Point UNIQUE pour la sauvegarde du patch ET l'export/import .msp.

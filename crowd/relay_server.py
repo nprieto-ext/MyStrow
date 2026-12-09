@@ -19,6 +19,16 @@ LIMITES (c'est le serveur qui compte, pas le QR code) :
   - une session meurt si MyStrow est absent 10 min, et au bout de 6 h ;
   - débit contrôleur plafonné (MAX_CTL_MSG_S).
 
+SHOW PRÉPARÉ (03/12/2026, pour monter à des milliers de téléphones) :
+MyStrow enregistre ce que font les zones pendant chaque titre REC Lumière et
+l'envoie ici une fois (« seq », bande de couleurs 25 images/s). Les téléphones la
+téléchargent en HTTP (GET /seq/<sid>/<clé>, gzip, cache immuable : la clé est le
+hash du contenu). Pendant le show, MyStrow n'envoie plus qu'un ordre « play »
+(clé + position + heure serveur) : chaque téléphone joue la bande tout seul, calé
+sur l'horloge du serveur → ~1 message par titre au lieu de 25 par seconde, et
+une 4G saturée ne fait plus décrocher la lumière. Les écarts (AKAI, noir…) sont
+envoyés en direct par-dessus (« s » avec o=1), puis « o0 » rend la main à la bande.
+
 Lancement (prototype, en local) :
     python crowd/relay_server.py            → http://0.0.0.0:8765
 Variables : CROWD_HOST, CROWD_PORT, CROWD_CAP (plafond absolu), CROWD_CAP_ESSAI,
@@ -26,6 +36,7 @@ UP_TICKET_SECRET (même valeur que dans functions/.env).
 """
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -50,6 +61,10 @@ SESSION_ORPHELINE_S = 600   # MyStrow absent depuis 10 min → session fermée
 SESSION_MAX_S = 6 * 3600
 MAX_CTL_MSG_S = 40
 MAX_ZONES = 8
+# Show préparé : bandes de couleurs (cf. docstring).
+SEQ_MAX_PAR_SESSION = 120         # titres
+SEQ_MAX_OCTETS = 3 * 1024 * 1024  # par bande, non compressée (≈ 2 h à 3 zones)
+SEQ_IMG_MS = 40                   # 25 images/s, même cadence que MyStrow
 
 FICHIER_PAGE = Path(__file__).with_name("phone.html")
 
@@ -93,6 +108,8 @@ class Session:
         self.zone_of = {}               # jeton → zone
         self.nz = 1
         self.last = None                # dernier message d'état (pour les arrivants)
+        self.seqs = {}                  # clé → (nb zones, bande gzip) : show préparé
+        self.play = None                # ordre « play » en cours (pour les arrivants)
         self._fenetre = (0.0, 0)        # anti-spam contrôleur
         self.total = 0                  # téléphones différents venus pendant la session
         self.pic = 0                    # maximum connectés en même temps
@@ -222,6 +239,46 @@ async def stats(request):
                              headers={"Cache-Control": "no-store"})
 
 
+async def seq_bande(request):
+    """Bande de couleurs d'un titre (show préparé), déjà gzippée.
+
+    La clé est le hash du contenu : la réponse ne change jamais → cache immuable
+    (un téléphone qui recharge la page ne la retélécharge pas)."""
+    s = SESSIONS.get(request.match_info["sid"])
+    b = s.seqs.get(request.match_info["cle"]) if s else None
+    if b is None:
+        return web.Response(status=404, text="inconnue")
+    return web.Response(body=b[1], content_type="application/octet-stream",
+                        headers={"Content-Encoding": "gzip",
+                                 "Cache-Control": "public, max-age=86400, immutable",
+                                 "Access-Control-Allow-Origin": "*"})
+
+
+def manifeste(s) -> dict:
+    return {"t": "m", "seq": {k: v[0] for k, v in s.seqs.items()}}
+
+
+def recevoir_bande(s, m) -> str:
+    """Valide et range une bande envoyée par MyStrow.
+    "nouvelle", "connue" (déjà là : reconnexion de MyStrow) ou "" (refusée)."""
+    k = str(m.get("k") or "")
+    if not (8 <= len(k) <= 40 and k.isalnum()):
+        return ""
+    if k in s.seqs:
+        return "connue"
+    if len(s.seqs) >= SEQ_MAX_PAR_SESSION:
+        return ""
+    try:
+        nz = int(m.get("nz", 0))
+        brut = base64.b64decode(m.get("d") or "", validate=True)
+    except (ValueError, TypeError):
+        return False
+    if not (1 <= nz <= MAX_ZONES) or not brut or len(brut) > SEQ_MAX_OCTETS or len(brut) % (nz * 4):
+        return ""
+    s.seqs[k] = (nz, gzip.compress(brut, 6))
+    return "nouvelle"
+
+
 # ── WebSocket MyStrow (contrôleur) ──────────────────────────────────────────
 
 def lire_ticket(ticket: str) -> dict | None:
@@ -274,7 +331,7 @@ async def ws_ctl(request):
             s.proprio = proprio
             SESSIONS[s.sid] = s
 
-    ws = web.WebSocketResponse(heartbeat=20)
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
     await ws.prepare(request)
     if s.ctl is not None and not s.ctl.closed:
         await s.ctl.close()
@@ -288,6 +345,25 @@ async def ws_ctl(request):
             if msg.type != WSMsgType.TEXT:
                 continue
             s.ctl_vu = time.time()
+            # Hors quota de débit : l'envoi des bandes (rafale au démarrage) et
+            # la synchro d'horloge de MyStrow.
+            if msg.data.startswith('{"t":"seq"'):
+                try:
+                    m = json.loads(msg.data)
+                except ValueError:
+                    continue
+                r = recevoir_bande(s, m)
+                if r == "nouvelle":
+                    await s.diffuser(manifeste(s))
+                if r:
+                    await ws.send_json({"t": "seq_ok", "k": m.get("k")})
+                continue
+            if msg.data.startswith('{"t":"p"'):
+                try:
+                    await ws.send_json({"t": "p", "c": json.loads(msg.data).get("c"), "s": now_ms()})
+                except ValueError:
+                    pass
+                continue
             debut, n = s._fenetre
             if time.time() - debut > 1:
                 s._fenetre = (time.time(), 1)
@@ -306,7 +382,27 @@ async def ws_ctl(request):
                     continue
                 s.nz = len(zones)
                 out = {"t": "s", "at": now_ms() + DELAI_MS, "z": zones}
-                s.last = out
+                if m.get("o"):
+                    out["o"] = 1        # correction par-dessus la bande en cours
+                else:
+                    s.last = out
+                await s.diffuser(out)
+            elif m.get("t") == "o0":
+                await s.diffuser({"t": "o0", "at": now_ms() + DELAI_MS})
+            elif m.get("t") == "play":
+                # Show préparé : « joue la bande k, qui était à la position pos
+                # (ms) à l'heure serveur ts ». k vide = retour au direct.
+                k = str(m.get("k") or "")
+                if k and k in s.seqs:
+                    try:
+                        out = {"t": "play", "k": k, "pos": int(m.get("pos", 0)),
+                               "ts": int(m.get("ts") or now_ms())}
+                    except (TypeError, ValueError):
+                        continue
+                    s.play = out
+                else:
+                    out = {"t": "play", "k": ""}
+                    s.play = None
                 await s.diffuser(out)
             elif m.get("t") == "stop":
                 await s.diffuser({"t": "end"})
@@ -356,8 +452,12 @@ async def ws_phone(request):
     s.pic = max(s.pic, s.connectes())
     zone = s.zone_of.get(tok, 0) % max(1, s.nz)
     await ws.send_json({"t": "hello", "tok": tok, "zone": zone, "srv": now_ms()})
+    if s.seqs:
+        await ws.send_json(manifeste(s))
     if s.last:
         await ws.send_json({**s.last, "at": now_ms()})
+    if s.play:
+        await ws.send_json(s.play)
     await s.compte_au_ctl()
 
     try:
@@ -421,6 +521,7 @@ def make_app() -> web.Application:
     app.router.add_get("/live/{sid}", page_live)
     app.router.add_get("/ws/ctl", ws_ctl)
     app.router.add_get("/ws/p/{sid}", ws_phone)
+    app.router.add_get("/seq/{sid}/{cle}", seq_bande)
     app.router.add_get("/health", sante)
     app.router.add_get("/stats", stats)
     app.cleanup_ctx.append(menage)

@@ -169,7 +169,7 @@ class PatchImportDialog(QDialog):
                           (C_ADDR, QHeaderView.Fixed), (C_CH, QHeaderView.Fixed),
                           (C_GRP, QHeaderView.Fixed)):
             hdr.setSectionResizeMode(col, mode)
-        self.table.setColumnWidth(C_CHK, 34)
+        self.table.setColumnWidth(C_CHK, 58)   # case + icône (34 px : l’icône débordait sur le nom)
         self.table.setColumnWidth(C_UNI, 54)
         self.table.setColumnWidth(C_ADDR, 70)
         self.table.setColumnWidth(C_CH, 48)
@@ -339,9 +339,15 @@ def review_file(parent, path: str, current_count: int = 0):
     (lignes, remplacer) ou None si l'utilisateur a renonce - a ce stade, RIEN
     n'a encore ete patche.
     """
-    est_tableau = not path.lower().endswith(".qxw")
-    parse = (patch_import.parse_table if est_tableau
-             else patch_import.parse_qlcplus_workspace)
+    low = path.lower()
+    est_tableau = not low.endswith((".qxw", ".mvr"))
+    if low.endswith(".mvr"):
+        import mvr_import
+        parse = mvr_import.parse_mvr
+    elif low.endswith(".qxw"):
+        parse = patch_import.parse_qlcplus_workspace
+    else:
+        parse = patch_import.parse_table
     try:
         entries, warnings = parse(path)
     except Exception as e:

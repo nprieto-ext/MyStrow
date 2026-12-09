@@ -72,7 +72,7 @@ AV_EXTENSIONS_FILTER = _ext_filter(tr("core3_001"), AUDIO_EXTENSIONS, VIDEO_EXTE
 
 # === CONFIGURATION GLOBALE ===
 APP_NAME = "MyStrow"
-VERSION = "3.2.26"
+VERSION = "3.2.27"
 
 # Période du timer d'envoi DMX, en millisecondes (25 ms = 40 fps).
 # Constante partagée et non valeur recopiée : le timer était relancé à 40 ms
@@ -549,6 +549,13 @@ def rest_pantilt(proj):
             _REST_CACHE.clear()
         _REST_CACHE[cle] = r
     return r
+
+
+# Valeur DMX du bouton « Prisme ON ». Beaucoup de spots chinois laissent le
+# prisme sorti sur 0-99 (« 0-99 off, 100-127 on, 128-255 rotation ») : 64 tombait
+# dans la zone OFF. 115 = prisme fixe sur ces spots, et prisme engagé sur les
+# canaux classiques « 0-7 off, 8-127 on ».
+PRISM_ON_DMX = 115
 
 
 # ── Plage utile par canal (« brider » un canal) ──────────────────────────────
@@ -1852,6 +1859,113 @@ def gobo_display_slot(proj, dmx) -> int:
         except (TypeError, ValueError):
             pass
     return gobo_slot_index(v)
+
+
+# ── Gobos du LIVE : une tuile = un gobo de la VRAIE roue ─────────────────────
+#
+# Avant (07/12/2026), la grille LIVE montrait les seize motifs symboliques
+# (« Étoile », « Anneau »…) mais envoyait le X-ième gobo de la vraie roue, ou
+# X × 16 quand la roue était plus courte - valeur qui peut tomber dans une
+# plage de rotation / shake. Le nom de la tuile, la vraie lyre et le plan
+# racontaient trois choses différentes.
+#
+# Règle : la grille suit la roue du modèle de lyre le plus présent (la
+# « référence »). Chaque autre lyre cherche sur SA roue le même gobo :
+# même forme (choisie dans l'éditeur de roue), sinon même nom, sinon même
+# position, sinon son dernier gobo. Jamais de valeur hors de sa roue.
+
+_GOBO_LIVE_TYPES = ("Moving Head", "Laser")
+GOBO_ICON_UNKNOWN = "◌"     # gobo réel dont la forme n'a pas été renseignée
+
+
+def _gobo_wheel(proj) -> list:
+    """Slots valides (dict avec `dmx`) de la roue de gobos de `proj`."""
+    out = []
+    for s in (getattr(proj, 'gobo_wheel_slots', None) or []):
+        if not isinstance(s, dict):
+            continue
+        try:
+            int(s.get('dmx'))
+        except (TypeError, ValueError):
+            continue
+        out.append(s)
+    return out[:GOBO_SLOT_COUNT]
+
+
+def _gobo_wheel_key(slots) -> tuple:
+    return tuple((int(s['dmx']), str(s.get('name', '')), s.get('shape')) for s in slots)
+
+
+def live_gobo_reference(projectors):
+    """Roue du modèle de lyre le plus présent, ou None (aucune roue connue).
+
+    Deux lyres du même modèle ont la même roue : on compte donc les roues, pas
+    les noms de modèle. À égalité, la première rencontrée dans le patch gagne.
+    """
+    counts, first = {}, {}
+    for p in projectors or []:
+        if getattr(p, 'fixture_type', '') not in _GOBO_LIVE_TYPES:
+            continue
+        slots = _gobo_wheel(p)
+        if not slots:
+            continue
+        k = _gobo_wheel_key(slots)
+        counts[k] = counts.get(k, 0) + 1
+        first.setdefault(k, slots)
+    if not counts:
+        return None
+    best = max(counts, key=lambda k: counts[k])   # max garde le 1er à égalité
+    return first[best]
+
+
+def live_gobo_tiles(reference) -> list:
+    """[(pictogramme, nom)] des tuiles LIVE pour cette référence."""
+    if not reference:
+        return [(GOBO_SLOT_ICONS[i], GOBO_SLOT_NAMES[i]) for i in range(GOBO_SLOT_COUNT)]
+    tiles = []
+    for i, s in enumerate(reference):
+        shape = s.get('shape')
+        try:
+            icon = GOBO_SLOT_ICONS[int(shape)]
+        except (TypeError, ValueError, IndexError):
+            icon = GOBO_SLOT_ICONS[0] if i == 0 else GOBO_ICON_UNKNOWN
+        name = str(s.get('name') or '').strip() or f"Gobo {i}"
+        tiles.append((icon, name))
+    return tiles
+
+
+def live_gobo_dmx(proj, idx, reference) -> int:
+    """Valeur Gobo à envoyer à `proj` pour la tuile LIVE `idx`."""
+    try:
+        idx = max(0, int(idx))
+    except (TypeError, ValueError):
+        idx = 0
+    if reference:
+        idx = min(idx, len(reference) - 1)
+        ref = reference[idx]
+        shape, name = ref.get('shape'), str(ref.get('name') or '').strip().lower()
+    else:
+        idx = min(idx, GOBO_SLOT_COUNT - 1)
+        shape, name = idx, ''
+    slots = _gobo_wheel(proj)
+    if not slots:
+        # Pas de roue connue : DMX symbolique de la forme, que les plans 2D/3D
+        # dessinent tels quels.
+        try:
+            return gobo_slot_dmx(int(shape))
+        except (TypeError, ValueError):
+            return gobo_slot_dmx(idx)
+    if reference and _gobo_wheel_key(slots) == _gobo_wheel_key(reference):
+        return int(slots[idx]['dmx'])
+    if shape is not None:
+        for s in slots:
+            if s.get('shape') is not None and str(s.get('shape')) == str(shape):
+                return int(s['dmx'])
+    if name:
+        for s in slots:
+            if str(s.get('name') or '').strip().lower() == name:
+                return int(s['dmx'])
+    return int(slots[min(idx, len(slots) - 1)]['dmx'])
 
 
 def fixture_projects_gobo(proj) -> bool:

@@ -56,6 +56,12 @@ class FauxProjecteur:
 class FauxMidi:
     midi_out = None
 
+    def __init__(self):
+        self.leds = {}   # (row, col) -> (velocity, luminosite) du dernier envoi
+
+    def set_pad_led(self, row, col, velocity, brightness_percent=100, rgb=None):
+        self.leds[(row, col)] = (velocity, brightness_percent)
+
 
 class FauxWin:
     """MainWindow reduite aux pads couleur et au momentane FLASH."""
@@ -71,6 +77,7 @@ class FauxWin:
     _restore_color_column = mw.MainWindow._restore_color_column
     _on_color_pad_pressed = mw.MainWindow._on_color_pad_pressed
     _on_color_pad_released = mw.MainWindow._on_color_pad_released
+    _send_color_column_leds = mw.MainWindow._send_color_column_leds
 
     # Groupes internes des 4 colonnes A B C D du test
     _GROUPES = ["face", "douche1", "douche2", "lat"]
@@ -126,6 +133,21 @@ def _scene():
     for c in range(4):
         w.activate_pad(w.pads[(BLANC, c)], c)
     return w
+
+
+class TestRetourLedApc(unittest.TestCase):
+    """Un clic souris sur un pad couleur doit rallumer l'APC comme un appui physique."""
+
+    def test_clic_ecran_allume_le_pad_et_attenue_la_colonne(self):
+        w = _scene()
+        w._on_color_pad_pressed(w.pads[(ROUGE, 2)], 2)
+        leds = w.midi_handler.leds
+        self.assertEqual(leds[(ROUGE, 2)][1], w.akai_active_brightness)
+        for r in range(8):
+            if r != ROUGE:
+                self.assertEqual(leds[(r, 2)][1], w.akai_inactive_brightness)
+        # Les autres colonnes gardent leur pad BLANC actif
+        self.assertEqual(leds[(BLANC, 1)][1], w.akai_active_brightness)
 
 
 class TestMomentaneSousFlash(unittest.TestCase):

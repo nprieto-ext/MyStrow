@@ -270,6 +270,35 @@ _TOOLTIP_APP_SS = ("QToolTip { " + _TOOLTIP_COLORS + " border:1px solid #3a3a3a;
                    " border-radius:4px; padding:1px 4px; }")
 
 
+
+def _install_qt_translator(app):
+    """Boutons standard de Qt (Yes/No/Cancel des QMessageBox…) dans la langue de MyStrow.
+
+    Sans traducteur Qt, toutes les questions affichaient « Yes / No » même en
+    français. On charge le fichier officiel qtbase_<langue>.qm fourni avec
+    PySide6 (embarqué par MyStrow.spec dans qt_translations/) : un QTranslator
+    C++ ordinaire, pas d'objet Python appelé à chaque traduction. Langue lue au
+    lancement (un changement de langue s'applique au redémarrage, comme le reste).
+    """
+    from i18n import get_language
+    from PySide6.QtCore import QTranslator, QLibraryInfo
+    lang = {"pt": "pt_BR"}.get(get_language(), get_language())
+    if lang == "en":
+        return
+    dirs = [os.path.join(getattr(sys, "_MEIPASS", ""), "qt_translations"),
+            QLibraryInfo.path(QLibraryInfo.TranslationsPath)]
+    try:
+        import PySide6
+        dirs.append(os.path.join(os.path.dirname(PySide6.__file__), "translations"))
+    except Exception:
+        pass
+    tr_qt = QTranslator(app)
+    for d in dirs:
+        if d and tr_qt.load(f"qtbase_{lang}", d):
+            app.installTranslator(tr_qt)
+            app._qt_translator = tr_qt   # garder une référence
+            return
+
 def _install_tooltip_style(app):
     """Un seul style de tooltip, lisible partout : fond sombre, texte clair.
 
@@ -502,6 +531,7 @@ def main():
     app.aboutToQuit.connect(restore_timer_resolution)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
+    _install_qt_translator(app)
     # Pas sur Mac tant que la version au minuteur n'y a pas été essayée : la
     # 3.2.10 (filtre sur QApplication) y plantait au lancement, clients Julien
     # et Mathieu du 30/10/2026.

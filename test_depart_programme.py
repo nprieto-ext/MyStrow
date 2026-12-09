@@ -87,12 +87,18 @@ class FauxWin(QObject):
     _schedule_fire                = MainWindow._schedule_fire
     _apply_show_schedule          = MainWindow._apply_show_schedule
     _schedule_next_departure      = MainWindow._schedule_next_departure
+    _SCHEDULE_ALL_DAYS            = MainWindow._SCHEDULE_ALL_DAYS
+    _clean_schedule_days          = MainWindow._clean_schedule_days
+    _schedule_day_ok              = MainWindow._schedule_day_ok
+    _schedule_label               = MainWindow._schedule_label
+    _schedule_day_names           = MainWindow._schedule_day_names
 
     def __init__(self, lignes=3, etat_player=QMediaPlayer.StoppedState):
         super().__init__()
         self.schedule_enabled = True
         self.schedule_time    = "20:00"
         self.schedule_autostart = True
+        self.schedule_days = [1, 2, 3, 4, 5, 6, 7]
         self._schedule_timer      = None
         self._schedule_fired_date = None
         self.seq    = FauxSeq(lignes)
@@ -220,8 +226,9 @@ check("reglage manuel d'une heure passee : pas de depart surprise",
 w = FauxWin()
 w.schedule_time = "19:45"
 etat = w._schedule_state()
-check("l'etat serialise porte l'activation, l'heure et le lancement auto",
-      etat == {"enabled": True, "time": "19:45", "autostart": True})
+check("l'etat serialise porte l'activation, l'heure, le lancement auto et les jours",
+      etat == {"enabled": True, "time": "19:45", "autostart": True,
+               "days": [1, 2, 3, 4, 5, 6, 7]})
 
 w2 = FauxWin()
 w2._apply_show_schedule({"version": 8, "schedule": etat})
@@ -277,6 +284,41 @@ check("show anterieur a la v8 : le timer est arrete",
       w3._schedule_timer is None or not w3._schedule_timer.isActive())
 w3._do_schedule_tick()
 check("show anterieur a la v8 : aucun lancement", w3.lancements == [])
+
+# ── 14. Jours de la semaine ────────────────────────────────────────────────
+from PySide6.QtCore import QDate
+_auj = QDate.currentDate().dayOfWeek()
+_autres = [d for d in range(1, 8) if d != _auj]
+w = FauxWin()
+w.schedule_time = heure_decalee(0)
+w.schedule_days = _autres
+w._do_schedule_tick()
+check("jours : jour non coche -> rien ne part", w.lancements == [])
+w.schedule_days = [_auj]
+w._do_schedule_tick()
+check("jours : jour coche -> le show part", w.lancements == [0])
+w = FauxWin()
+w.schedule_time = heure_decalee(+2)
+w.schedule_days = [_auj % 7 + 1]          # demain seulement
+nxt = w._schedule_next_departure()
+check("jours : prochain depart = demain si seul demain est coche",
+      nxt is not None and nxt.date() == QDate.currentDate().addDays(1))
+w.schedule_days = [_auj]
+w.schedule_time = heure_decalee(-3)
+nxt = w._schedule_next_departure()
+check("jours : seul aujourd'hui coche, heure passee -> dans 7 jours",
+      nxt is not None and nxt.date() == QDate.currentDate().addDays(7))
+check("jours : liste vide -> tous les jours",
+      FauxWin._clean_schedule_days([]) == [1, 2, 3, 4, 5, 6, 7])
+check("jours : valeurs bidon filtrees",
+      FauxWin._clean_schedule_days([5, "6", 9, 0]) == [5, 6])
+wd = FauxWin()
+wd._apply_show_schedule({"version": 8, "schedule": {"enabled": True, "time": "20:00"}})
+check("jours : show sans la cle -> tous les jours", wd.schedule_days == [1, 2, 3, 4, 5, 6, 7])
+wd._apply_show_schedule({"version": 8, "schedule": {"enabled": True, "time": "20:00", "days": [5, 6]}})
+check("jours : relecture des jours", wd.schedule_days == [5, 6])
+check("jours : sauvegarde des jours", wd._schedule_state()["days"] == [5, 6])
+check("jours : libelle avec les jours", "20:00 (" in wd._schedule_label())
 
 print()
 if ECHECS:

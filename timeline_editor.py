@@ -665,8 +665,13 @@ class LightTimelineEditor(QDialog):
             self.tracks.append(track)
             self.track_map[gname] = track
             tracks_layout.addWidget(track)
-            for key in par_groupe.pop(gname, []):
+            cles = par_groupe.pop(gname, [])
+            for key in cles:
                 self._add_projector_track_named(key)
+            if cles:
+                # Flèche de repli dans l'en-tête du groupe (cf. toggle_group_fold)
+                track.foldable = True
+                track._n_proj = len(cles)
 
         # Fixtures dont le groupe n'a PAS de piste (machines à fumée, groupe
         # inconnu) : elles gardent la leur, à la fin, sinon elles seraient
@@ -4289,8 +4294,56 @@ class LightTimelineEditor(QDialog):
         """Une ligne s'affiche si elle n'est ni masquée ni dans un paquet replié."""
         visible = not getattr(track, 'row_hidden', False)
         if getattr(track, 'is_projector_track', False):
-            visible = visible and getattr(self, '_view_proj_open', True)
+            visible = (visible and getattr(self, '_view_proj_open', True)
+                       and self._projector_key_group(track.name) not in self._folded_groups_set())
         track.setVisible(visible)
+
+    # ── Repli par groupe ──────────────────────────────────────────────────
+    # Un groupe de 130 boules, c'est 130 lignes « un projecteur seul » sous sa
+    # piste : la flèche de l'en-tête du groupe replie son paquet, et SEULEMENT
+    # le sien (le menu Affichage › Projecteurs replie tout d'un coup). Purement
+    # visuel, comme l'oeil : les blocs restent posés et sortent en show.
+    _FOLD_AUTO_MIN = 13      # au-delà de 12 projecteurs, un groupe part replié
+
+    @staticmethod
+    def _projector_key_group(key):
+        """« @G12 » → « G » (cf. core.projector_track_key)."""
+        import re as _re
+        m = _re.match(r'^@(.*?)(\d+)$', key or '')
+        return m.group(1) if m else ''
+
+    def _folded_groups_set(self):
+        fg = getattr(self, '_folded_groups', None)
+        if fg is None:
+            saved = getattr(self.main_window, 'rec_view_folded_groups', None)
+            if saved is None:
+                fg = {t.name for t in getattr(self, 'tracks', []) or []
+                      if getattr(t, 'foldable', False)
+                      and getattr(t, '_n_proj', 0) >= self._FOLD_AUTO_MIN}
+            else:
+                fg = set(saved)
+            self._folded_groups = fg
+            for t in getattr(self, 'tracks', []) or []:
+                if getattr(t, 'foldable', False):
+                    t.folded = t.name in fg
+        return fg
+
+    def toggle_group_fold(self, gname):
+        """Replie / déplie les pistes projecteur du groupe `gname`."""
+        fg = self._folded_groups_set()
+        if gname in fg:
+            fg.discard(gname)
+        else:
+            fg.add(gname)
+        grp = self.track_map.get(gname)
+        if grp is not None:
+            grp.folded = gname in fg
+            grp.update()
+        for t in getattr(self, '_projector_tracks', []) or []:
+            if self._projector_key_group(t.name) == gname:
+                self._sync_track_visibility(t)
+        self.main_window.rec_view_folded_groups = sorted(fg)
+        self._save_view_prefs()
 
     def set_track_row_visible(self, track, visible, save=True):
         """Masque ou réaffiche UNE ligne (l'oeil de l'en-tête, ou le menu).

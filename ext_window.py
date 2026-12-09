@@ -453,8 +453,47 @@ class ExtFaderBlock(ExtBlock):
 # ──────────────────────────────────────────────────────────────────────
 class ExtClockBlock(ExtBlock):
     """Bloc horloge digitale : affiche l'heure courante (HH:MM:SS), rafraîchie
-    chaque seconde. Déplaçable / redimensionnable comme les autres blocs ;
-    un clic en Live ne déclenche aucune action."""
+    chaque seconde. Départ programmé armé ⇒ décompte « ⏰ HH:MM:SS » (orange
+    la dernière minute) avec l'heure et le jour du départ dessous, comme
+    l'horloge de la barre. Un clic en Live ouvre le départ programmé."""
+
+    def _countdown(self):
+        """(texte décompte, sous-titre, bientôt) ou None si rien d'armé."""
+        src = getattr(self.canvas, "countdown_source", None)
+        if src is None:
+            return None
+        try:
+            info = src()
+        except Exception:
+            return None
+        if not info or info.get("target") is None:
+            return None
+        from PySide6.QtCore import QDateTime, QDate, QLocale
+        target = info["target"]
+        secs = max(0, QDateTime.currentDateTime().secsTo(target))
+        h, rem = divmod(secs, 3600)
+        m, s = divmod(rem, 60)
+        d = target.date()
+        if d == QDate.currentDate():
+            when = target.toString("HH:mm")
+        else:
+            try:
+                from i18n import get_language
+                loc = QLocale(get_language() or "fr")
+            except Exception:
+                loc = QLocale()
+            when = f"{loc.dayName(d.dayOfWeek(), QLocale.ShortFormat).rstrip('.')} {target.toString('HH:mm')}"
+        # Plus de 24 h (jours non cochés) : « 2j 23:59 » plutôt que « 71:59:58 »
+        if h >= 24:
+            try:
+                from i18n import get_language
+                _j = "j" if get_language() == "fr" else "d"
+            except Exception:
+                _j = "d"
+            txt = f"{h // 24}{_j} {h % 24:02d}:{m:02d}"
+        else:
+            txt = f"{h:02d}:{m:02d}:{s:02d}"
+        return txt, f"⏰ {when}", secs <= 60
 
     def __init__(self, spec: dict, canvas: "GridCanvas"):
         super().__init__(spec, canvas)
@@ -477,12 +516,27 @@ class ExtClockBlock(ExtBlock):
         p.fillRect(0, 0, w, h, QColor("#0d0d0d"))
         pen = QPen(accent); pen.setWidth(2); p.setPen(pen)
         p.drawRoundedRect(1, 1, w - 2, h - 2, 8, 8)
-        now = datetime.datetime.now().strftime("%H:%M:%S")
-        p.setPen(QColor("#f0f0f0"))
-        f = QFont("Consolas"); f.setBold(True)
-        f.setPixelSize(max(11, int(min(h * 0.5, w / 5.2))))
-        p.setFont(f)
-        p.drawText(self.rect(), Qt.AlignCenter, now)
+        cd = self._countdown()
+        if cd is None:
+            now = datetime.datetime.now().strftime("%H:%M:%S")
+            p.setPen(QColor("#f0f0f0"))
+            f = QFont("Consolas"); f.setBold(True)
+            f.setPixelSize(max(11, int(min(h * 0.5, w / 5.2))))
+            p.setFont(f)
+            p.drawText(self.rect(), Qt.AlignCenter, now)
+        else:
+            txt, sub, soon = cd
+            col = QColor("#ff9a2a") if soon else QColor("#00d4ff")
+            f = QFont("Consolas"); f.setBold(True)
+            f.setPixelSize(max(10, int(min(h * 0.42, w / 6.4))))
+            p.setFont(f); p.setPen(col)
+            p.drawText(self.rect().adjusted(2, 0, -2, -int(h * 0.22)),
+                       Qt.AlignCenter, txt)
+            fs = QFont(); fs.setBold(True)
+            fs.setPixelSize(max(8, int(min(h * 0.2, w / 9))))
+            p.setFont(fs); p.setPen(QColor("#aaaaaa"))
+            p.drawText(self.rect().adjusted(2, 0, -2, -4),
+                       Qt.AlignBottom | Qt.AlignHCenter, sub)
         if self.canvas.edit_mode:
             pen2 = QPen(accent); pen2.setWidth(2); p.setPen(pen2)
             for off in (5, 9, 13):
@@ -559,6 +613,9 @@ class GridCanvas(QWidget):
         self.flash_on_cb = None     # callback(action, block) appui en mode flash
         self.flash_off_cb = None    # callback(action, block) relâché en mode flash
         self.group_display = {}     # {groupe interne: lettre} pour les suffixes
+        # callable -> dict {target: QDateTime, ...} | None : départ programmé
+        # armé (même source que l'horloge de la barre, MainWindow._clock_schedule_info)
+        self.countdown_source = None
         self.on_changed = None      # callback() après mutation (pour auto-save)
         self._loading = False       # True pendant le chargement (pas d'auto-save)
         self.setStyleSheet("background:#0e0e0e;")
@@ -887,6 +944,7 @@ class ExtWindow(QMainWindow):
         self.canvas.flash_on_cb = self._dispatch_flash_on
         self.canvas.flash_off_cb = self._dispatch_flash_off
         self.canvas.group_display = getattr(self._owner, "GROUP_DISPLAY", {}) or {}
+        self.canvas.countdown_source = getattr(self._owner, "_clock_schedule_info", None)
         self.canvas.on_changed = self._save_layout
         rv.addWidget(self.canvas, 1)
         return right
@@ -1195,8 +1253,14 @@ class ExtWindow(QMainWindow):
             if hasattr(owner, "on_cartouche_clicked"):
                 owner.on_cartouche_clicked(idx)
             self._flash_status(f"Slot {idx + 1}")
-        elif t in ("fader", "clock"):
-            pass   # fader = glissé (ExtFaderBlock) ; clock = affichage seul
+        elif t == "clock":
+            # Même geste que l'horloge de la barre : ouvrir le départ programmé
+            # (heure, jours, lancement auto). Demande client 02/12/2026.
+            if hasattr(owner, "_open_schedule_dialog"):
+                owner._open_schedule_dialog()
+                self.canvas.update()
+        elif t == "fader":
+            pass   # fader = glissé (ExtFaderBlock)
         else:
             self._flash_status(tr("ext3_048", a=action.get('what', t)))
 

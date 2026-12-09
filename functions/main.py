@@ -360,6 +360,9 @@ def _get_plan_price_ttc(plan_type: str) -> float:
         "boitier":  lambda: _cfg("STRIPE_PRICE_BOITIER"),
         "pass_light": lambda: _cfg("STRIPE_PRICE_PASS_LIGHT", _PRICE_PASS_LIGHT),
         "pass_light_1000": lambda: _cfg("STRIPE_PRICE_PASS_LIGHT_1000", _PRICE_PASS_LIGHT_1000),
+        "pass_light_2500": lambda: _PASS_LIGHT_GRANDS["pass_light_2500"][1],
+        "pass_light_5000": lambda: _PASS_LIGHT_GRANDS["pass_light_5000"][1],
+        "pass_light_10000": lambda: _PASS_LIGHT_GRANDS["pass_light_10000"][1],
     }
     fn = _map.get(plan_type)
     if not fn:
@@ -385,6 +388,9 @@ def _plan_label(plan_type: str, lang: str = "fr") -> str:
             "boitier":  "Interface USB-DMX MyStrow (sans licence)",
             "pass_light": "Pass événement MyStrow Light - 500 téléphones pendant 24 h",
             "pass_light_1000": "Pass événement MyStrow Light - 1000 téléphones pendant 24 h",
+            "pass_light_2500": "Pass événement MyStrow Light - 2500 téléphones pendant 24 h",
+            "pass_light_5000": "Pass événement MyStrow Light - 5000 téléphones pendant 24 h",
+            "pass_light_10000": "Pass événement MyStrow Light - 10000 téléphones pendant 24 h",
         },
         "en": {
             "monthly":  "MyStrow License - Monthly",
@@ -396,6 +402,9 @@ def _plan_label(plan_type: str, lang: str = "fr") -> str:
             "boitier":  "MyStrow USB-DMX interface (no license)",
             "pass_light": "MyStrow Light event pass - 500 phones for 24 h",
             "pass_light_1000": "MyStrow Light event pass - 1000 phones for 24 h",
+            "pass_light_2500": "MyStrow Light event pass - 2500 phones for 24 h",
+            "pass_light_5000": "MyStrow Light event pass - 5000 phones for 24 h",
+            "pass_light_10000": "MyStrow Light event pass - 10000 phones for 24 h",
         },
     }
     table   = labels.get(lang, labels["fr"])
@@ -717,8 +726,13 @@ def _siren_from_vat(vat_number: str) -> str:
     return ""
 
 
+_axonaut_last_status = 0   # code HTTP du dernier appel Axonaut (0 = pas de réponse HTTP)
+
+
 def _axonaut(method: str, path: str, payload: dict | None = None):
     """Appel générique API Axonaut."""
+    global _axonaut_last_status
+    _axonaut_last_status = 0
     key = _axonaut_key()
     if not key:
         return None
@@ -730,8 +744,10 @@ def _axonaut(method: str, path: str, payload: dict | None = None):
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
+            _axonaut_last_status = resp.status
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
+        _axonaut_last_status = e.code
         print(f"[Axonaut] HTTP {e.code} - {path}")
         return None
     except Exception as e:
@@ -910,13 +926,28 @@ def _axonaut_register_payment(invoice_id: int, amount_ttc: float, reference: str
     # `date` du schéma invoicePayment.post - une date seule "YYYY-MM-DD" est
     # rejetée (HTTP 4xx) et la facture reste impayée.
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")  # 2026-06-02T12:34:56+00:00
-    result = _axonaut("POST", "/payments", {
+    payload = {
         "invoice_id": invoice_id,
         "amount":     round(amount_ttc, 2),
         "date":       now_iso,
         "nature":     nature,                  # 4 = CB (Stripe), 6 = Autre (avoir)
         "reference":  (reference or "Stripe")[:30],
-    })
+    }
+    # Une facture tout juste créée peut rester « introuvable » (HTTP 404) chez
+    # Axonaut pendant quelques secondes : le paiement était alors refusé et la
+    # facture restait « à payer » alors que Stripe avait encaissé (14/11/2026,
+    # facture F20261114-11163). On réessaie UNIQUEMENT sur 404 : une autre
+    # erreur (timeout notamment) a pu enregistrer le paiement côté Axonaut, et
+    # le renvoyer créerait un double encaissement.
+    result = None
+    for delay in (0, 2, 4, 8):          # 1 essai + 3 reprises, 14 s au plus
+        if delay:
+            print(f"[Axonaut] Facture {invoice_id} pas encore visible (404), "
+                  f"nouvel essai dans {delay} s")
+            time.sleep(delay)
+        result = _axonaut("POST", "/payments", payload)
+        if result or _axonaut_last_status != 404:
+            break
     if result:
         print(f"[Axonaut] Paiement enregistré : invoice_id={invoice_id} montant={round(amount_ttc, 2)} € TTC")
     else:
@@ -1678,9 +1709,32 @@ def _on_checkout_completed(session: dict) -> None:
         country=cust_address.get("country"),
     )
 
+    # Paiement d'une facture Axonaut déjà émise, via un Payment Link créé à la
+    # main dans le Dashboard Stripe MyStrow avec la métadonnée
+    # `facture_axonaut` = id de la facture (copiée sur la session par Stripe).
+    # On solde la facture, on ne crée ni licence, ni pass, ni seconde facture.
+    # Deux marqueurs acceptés : la métadonnée du lien, ou `?client_reference_id=
+    # facture-<id>` ajouté à l'URL du lien (toujours recopié sur la session).
+    facture_id = str((session.get("metadata") or {}).get("facture_axonaut") or "").strip()
+    _cref = (session.get("client_reference_id") or "").strip()
+    if not facture_id and _cref.startswith("facture-"):
+        facture_id = _cref[len("facture-"):]
+    if facture_id and not sub_id:
+        ref_paiement = session.get("payment_intent") or session.get("id", "")
+        if facture_id.isdigit():
+            _axonaut_register_payment(int(facture_id), amount_ttc, ref_paiement)
+        _alert_admin(f"💳 Facture Axonaut {html_escape(facture_id)} payée par Stripe",
+                     f"<p>{html_escape(email or '?')} - {amount_ttc} € TTC - {html_escape(ref_paiement)}</p>"
+                     "<p>Paiement enregistré sur la facture (à vérifier dans Axonaut).</p>")
+        return
+
     # Pack boîtier : AUCUNE licence à créer ici (le code est sur la carte
     # dans la boîte, cf. activate_code). Sans ce détour, un paiement unique
     # sans abonnement retombait sur « lifetime » et offrait une licence à vie.
+    if not sub_id and (session.get("payment_link") or "") == _PAYMENTLINK_PASSAGE_VIE:
+        _on_passage_vie_checkout(session, email, lang, amount_ttc, cust_name, cust_address,
+                                 tax_rate, stripe_tax, vat_number)
+        return
     if not sub_id and _est_pass_light(session):
         _on_pass_light_checkout(session, email, lang, amount_ttc, cust_name, cust_address,
                                 tax_rate, stripe_tax, vat_number)
@@ -1691,6 +1745,17 @@ def _on_checkout_completed(session: dict) -> None:
             _on_pack_checkout(session, pack, email, lang, amount_ttc,
                               tax_rate, stripe_tax, vat_number)
             return
+    # Paiement unique qui n'est passé par AUCUN de nos Payment Links : par
+    # exemple le bouton « Payer » d'une facture Axonaut (Stripe Checkout créé
+    # par Axonaut sur notre compte). Axonaut solde lui-même sa facture ; ici on
+    # ne crée rien. Sans ce garde, le repli ci-dessous offrait une licence à vie.
+    if not sub_id and not session.get("payment_link"):
+        print(f"[Handler] Paiement hors Payment Link ignoré - session {session.get('id')}")
+        _alert_admin("💳 Paiement Stripe hors lien MyStrow (facture Axonaut ?)",
+                     f"<p>{html_escape(email or '?')} - {amount_ttc} € TTC - session "
+                     f"{html_escape(session.get('id') or '?')}</p><p>Aucune licence créée. "
+                     "Vérifier que la facture Axonaut correspondante est bien soldée.</p>")
+        return
 
     # Détermine le plan depuis l'abonnement Stripe
     plan_type = "lifetime"
@@ -1825,14 +1890,25 @@ _PAYMENTLINK_PASS_LIGHT = "plink_1UhoDu1gGkNcl6caROVpUDYk"
 _PRICE_PASS_LIGHT = "price_1UhoDS1gGkNcl6caQHi3rZry"
 _PAYMENTLINK_PASS_LIGHT_1000 = "plink_1UhoDv1gGkNcl6caZhytv8bB"
 _PRICE_PASS_LIGHT_1000 = "price_1UhoDe1gGkNcl6caVqCkHNgL"
-_PASS_LIGHT_CAPS = {"pass_light": 500, "pass_light_1000": 1000}
+# 03/12/2026 : grands pass (show préparé) — 2500 = 499 €, 5000 = 799 €, 10000 = 1290 € TTC.
+# plan → (Payment Link, prix). Liens créés DÉSACTIVÉS, à activer après déploiement.
+_PASS_LIGHT_GRANDS = {
+    "pass_light_2500": ("plink_1UigNF1gGkNcl6caOIkQMj3T", "price_1UigN01gGkNcl6caF9VBBUyH"),
+    "pass_light_5000": ("plink_1UigNG1gGkNcl6caGekvvW2O", "price_1UigN11gGkNcl6calloTdJCY"),
+    "pass_light_10000": ("plink_1UigNH1gGkNcl6ca930g3fOb", "price_1UigN21gGkNcl6caGpscX6PH"),
+}
+_PASS_LIGHT_CAPS = {"pass_light": 500, "pass_light_1000": 1000,
+                    "pass_light_2500": 2500, "pass_light_5000": 5000, "pass_light_10000": 10000}
 
 
 def _pass_light_plan(session: dict) -> str:
-    """"pass_light" (500), "pass_light_1000" (1000) ou "" selon le Payment Link."""
+    """"pass_light" (500), "pass_light_1000" … "pass_light_10000" ou "" selon le Payment Link."""
     lien = (session.get("payment_link") or "").strip()
     if not lien:
         return ""
+    for plan, (plink, _prix) in _PASS_LIGHT_GRANDS.items():
+        if lien == plink:
+            return plan
     if lien == _cfg("STRIPE_PAYMENTLINK_PASS_LIGHT_1000", _PAYMENTLINK_PASS_LIGHT_1000).strip():
         return "pass_light_1000"
     if lien in (_cfg("STRIPE_PAYMENTLINK_PASS_LIGHT", _PAYMENTLINK_PASS_LIGHT).strip(),
@@ -2267,6 +2343,145 @@ sur votre compte : connectez-vous simplement à MyStrow avec vos identifiants ha
     _send_email(email, subject, content, lang=lang)
 
 
+# ── Passerelles de formule (04/12/2026) ─────────────────────────────────────
+# Licence 1 an (abonnement annuel Stripe ou boîtier 12 mois) → licence à vie
+# pour 199 € TTC, paiement unique. Licences 1 et 2 mois → abonnement annuel
+# Stripe au prix normal (lien du /shop). Proposées dans compte.html et dans
+# la relance de fin de licence boîtier. Le lien porte `client_reference_id=uid`
+# (compte.html, relance) : c'est lui qui désigne le compte, l'adresse du
+# paiement ne sert qu'en repli.
+_PAYMENTLINK_PASSAGE_VIE = "plink_1UiuuI1gGkNcl6caYsTEmEYN"
+_URL_PASSAGE_VIE = "https://buy.stripe.com/9B65kvcFfe3C9t6eZe08g0o"   # 199 € TTC, prod_VkPjvwlOK80tN5
+_URL_ABO_ANNUEL  = "https://buy.stripe.com/dRm4greNn0cM48MbN208g05"   # même lien que /shop
+
+
+def _eligible_passage_vie(lic: dict) -> bool:
+    """Licence 1 an (Stripe annuel ou boîtier 12 mois), pas déjà à vie."""
+    if (lic.get("plan_type") or "") == "lifetime":
+        return False
+    if (lic.get("plan_type") or "") == "annual" and lic.get("stripe_subscription_id"):
+        return True
+    return bool(lic.get("boitier_serial")) and _boitier_months_of(lic) >= 12
+
+
+def _lien_passerelle(base: str, email: str, uid: str = "", utm: str = "") -> str:
+    """Payment Link pré-rempli : adresse du compte + uid (client_reference_id)."""
+    params = {"prefilled_email": email}
+    if uid:
+        params["client_reference_id"] = uid
+    if utm:
+        params.update({"utm_source": "mystrow", "utm_medium": "email", "utm_campaign": utm})
+    return f"{base}?{urllib.parse.urlencode(params)}"
+
+
+def _est_lifetime(uid: str) -> bool:
+    try:
+        snap = _get_db().collection("licenses").document(uid).get()
+        return snap.exists and (snap.to_dict() or {}).get("plan_type") == "lifetime"
+    except Exception:
+        return False
+
+
+def _on_passage_vie_checkout(session: dict, email: str, lang: str, amount_ttc,
+                             cust_name: str, cust_address: dict, tax_rate,
+                             stripe_tax: bool, vat_number: str) -> None:
+    """Passage 1 an → à vie payé (199 €). Compte désigné par client_reference_id."""
+    db  = _get_db()
+    ref_paiement = session.get("payment_intent") or session.get("id", "")
+    uid = (session.get("client_reference_id") or "").strip()
+    lic = {}
+    if uid:
+        snap = db.collection("licenses").document(uid).get()
+        lic = (snap.to_dict() or {}) if snap.exists else {}
+        if not snap.exists:
+            uid = ""
+    if not uid and email:
+        try:
+            uid = auth.get_user_by_email(email).uid
+            snap = db.collection("licenses").document(uid).get()
+            lic = (snap.to_dict() or {}) if snap.exists else {}
+        except Exception:
+            uid = ""
+
+    if not uid or not _eligible_passage_vie(lic):
+        # Payé, mais pas de licence 1 an en face (lien partagé, autre adresse,
+        # déjà à vie…) : on ne pose rien, Nicolas tranche (rembourser ou
+        # passer le compte à vie à la main).
+        print(f"[passage_vie] NON ÉLIGIBLE {email} uid={uid or '?'} plan={lic.get('plan_type')}")
+        _alert_admin("⚠️ Passage à vie payé mais compte non éligible",
+                     f"<p>{html_escape(email or '?')} a payé {amount_ttc} € TTC "
+                     f"({html_escape(ref_paiement)}).</p><p>Compte : {html_escape(uid or 'introuvable')}"
+                     f" - plan {html_escape(str(lic.get('plan_type') or '-'))}.</p>"
+                     "<p><b>Rien n'a été modifié.</b> À traiter à la main : rembourser, ou "
+                     "passer le compte à vie.</p>")
+        return
+
+    acct_email = lic.get("email") or email
+    sub_id     = lic.get("stripe_subscription_id") or ""
+    _set_license(uid, acct_email, "lifetime", _compute_expiry("lifetime"),
+                 # Ne pas remplacer le client Stripe de l'abonnement annuel :
+                 # sa résiliation (ci-dessous) doit encore retrouver ce compte.
+                 stripe_customer_id="" if lic.get("stripe_customer_id") else (session.get("customer") or ""),
+                 lang=lic.get("lang") or lang)
+    db.collection("licenses").document(uid).set({
+        "passage_vie_utc":       time.time(),
+        "passage_vie_ref":       ref_paiement,
+        "passage_vie_prev_plan_type": lic.get("plan_type", ""),
+        "passage_vie_prev_expiry_utc": lic.get("expiry_utc", 0),
+    }, merge=True)
+
+    # L'abonnement annuel ne doit plus prélever. Fin de période plutôt
+    # qu'immédiat : pas de remboursement au prorata à gérer, et la
+    # résiliation finale est ignorée pour un compte à vie (_est_lifetime).
+    if sub_id:
+        try:
+            _stripe_post(f"/subscriptions/{sub_id}", {"cancel_at_period_end": "true"})
+        except Exception as e:
+            _alert_admin("MyStrow - Passage à vie : abonnement à résilier",
+                         f"<p>{html_escape(acct_email)} est passé à vie mais la résiliation de "
+                         f"<b>{html_escape(sub_id)}</b> a échoué : {html_escape(str(e))}. "
+                         "À résilier à la main.</p>")
+
+    _email_passage_vie(acct_email, lic.get("lang") or lang)
+    try:
+        _brevo_sync_client(acct_email, uid, "lifetime", _compute_expiry("lifetime"),
+                           lic.get("lang") or lang, "")
+    except Exception as e:
+        print(f"[passage_vie] Brevo {acct_email} : {e}")
+    company_id = _axonaut_get_or_create_company(acct_email, cust_name, address=cust_address,
+                                                uid=uid, vat_number=vat_number)
+    _axonaut_create_invoice(company_id, "lifetime", amount_ttc, stripe_ref=ref_paiement,
+                            uid=uid, tax_rate_stripe=tax_rate, stripe_tax=stripe_tax)
+    _alert_admin("🎉 Passage à vie (199 €)",
+                 f"<p>{html_escape(acct_email)} - ancien plan "
+                 f"{html_escape(str(lic.get('plan_type') or '-'))}"
+                 f"{' (boîtier ' + str(_boitier_months_of(lic)) + ' mois)' if lic.get('boitier_serial') else ''}"
+                 f"{' - abonnement ' + html_escape(sub_id) + ' résilié en fin de période' if sub_id else ''}.</p>")
+    print(f"[passage_vie] {acct_email} (uid={uid}) passé à vie")
+
+
+def _email_passage_vie(email: str, lang: str = "fr") -> None:
+    if lang == "en":
+        subject = "MyStrow - Your license is now a lifetime license"
+        content = """
+<h2>Welcome to MyStrow for life</h2>
+<p>Thank you! Your license is now a <b>lifetime license</b>: just restart MyStrow,
+with your usual credentials.</p>
+<p>No more subscription, updates included for life. If you had a yearly
+subscription, it has been cancelled: you will not be charged again.</p>
+"""
+    else:
+        subject = "MyStrow - Votre licence passe à vie"
+        content = """
+<h2>Bienvenue dans MyStrow à vie</h2>
+<p>Merci ! Votre licence est désormais une <b>licence à vie</b> : relancez simplement
+MyStrow, avec vos identifiants habituels.</p>
+<p>Plus d'abonnement, mises à jour incluses à vie. Si vous aviez un abonnement
+annuel, il est résilié : vous ne serez plus prélevé.</p>
+"""
+    _send_email(email, subject, content, lang=lang)
+
+
 def _email_pack_confirmation(email: str, plan: str, ref: str, lang: str = "fr",
                              invoice_url: str = "") -> None:
     label = _plan_label(plan, lang) if plan else ("MyStrow Pack" if lang == "en" else "Pack MyStrow")
@@ -2416,7 +2631,12 @@ def _stock_fanny_affiche() -> dict:
         d = db.collection(_STOCK_FANNY[0]).document(_STOCK_FANNY[1]).get()
         if not d.exists:
             return {}
-        physique = int((d.to_dict() or {}).get("boitier", 0))
+        sd = d.to_dict() or {}
+        # Interrupteur « interface seule en pause » (08/12/2026 : plus aucune
+        # en vente) : /shop affiche « épuisé » sans toucher au compte de Fanny.
+        if sd.get("interface_en_vente") is False:
+            return {"boitier": 0}
+        physique = int(sd.get("boitier", 0))
         return {"boitier": max(0, physique - _interfaces_reservees(db))}
     try:
         return _estim_cached(("stock_fanny",), 300, lire)
@@ -2562,7 +2782,8 @@ def _enregistrer_suivi(ref, cmd: dict, order_id: str, transp: str, suivi: str,
     est une correction : le client reçoit le nouveau numéro, signalé comme tel.
     Retourne le colis enregistré, ou None si transporteur / numéro invalides.
     """
-    code = re.sub(r"\s+", "", suivi or "").upper()
+    # Caractères invisibles d'un copier-coller (U+200E…) : seuls A-Z 0-9 comptent.
+    code = re.sub(r"[^A-Z0-9]", "", (suivi or "").upper())
     if transp not in _TRANSPORTEURS or not re.fullmatch(r"[A-Z0-9]{6,40}", code):
         return None
     nom, url = _TRANSPORTEURS[transp]
@@ -2964,6 +3185,10 @@ def _on_subscription_deleted(subscription: dict) -> None:
     if not uid:
         print(f"[subscription.deleted] UID introuvable pour customer {customer_id}")
         return
+    if _est_lifetime(uid):
+        # Abonnement annuel résilié après un passage à vie : rien à révoquer.
+        print(f"[subscription.deleted] uid={uid} à vie - fin d'abonnement ignorée")
+        return
 
     lang = _lang_for_uid(uid)
     _revoke_license(uid)
@@ -3031,6 +3256,9 @@ def _on_subscription_updated(subscription: dict) -> None:
     if not uid:
         print(f"[subscription.updated] UID introuvable pour customer {customer_id} (status={status})")
         return
+    if _est_lifetime(uid):
+        print(f"[subscription.updated] uid={uid} à vie - statut {status} ignoré")
+        return
 
     lang = _lang_for_uid(uid)
     _revoke_license(uid)
@@ -3045,6 +3273,81 @@ def _on_subscription_updated(subscription: dict) -> None:
         _email_cancelled(email, lang)
 
     print(f"[subscription.updated] uid={uid} status={status} - licence révoquée")
+
+
+# ===========================================================================
+# CLOUD FUNCTION: change_password (espace « Mon compte » du site)
+# ===========================================================================
+
+@https_fn.on_request(max_instances=5)
+def change_password(req: https_fn.Request) -> https_fn.Response:
+    """
+    POST /change_password, Authorization: Bearer <idToken>, body {"password": "..."}
+
+    04/12/2026. Le client choisit lui-même son mot de passe depuis compte.html.
+
+    Preuve du mot de passe actuel : la page se reconnecte d'abord avec
+    (email, mot de passe actuel) et n'envoie que le jeton TOUT FRAIS obtenu ;
+    on exige ici une authentification de moins de 5 minutes (`auth_time`).
+    Un jeton volé ou une session restée ouverte ne suffit donc pas.
+
+    ⚠ `licenses/{uid}.password` (copie en clair renvoyée par send_reset_email)
+    est EFFACÉE, pas mise à jour : on ne stocke pas en clair un mot de passe
+    choisi par le client (souvent réutilisé ailleurs). Après un oubli,
+    send_reset_email, ne trouvant plus de copie, en génère un neuf et l'envoie.
+    Le changement révoque les sessions : les ordinateurs redemandent une
+    connexion (fbc3_041 côté appli).
+    """
+    _C = _cors_app(req)
+    _H = {**_C, "Content-Type": "application/json"}
+    if req.method == "OPTIONS":
+        return https_fn.Response("", status=204, headers=_C)
+    if req.method != "POST":
+        return https_fn.Response("Method not allowed", status=405, headers=_C)
+
+    def _rep(ok: bool, msg: str = "", status: int = 200):
+        return https_fn.Response(json.dumps({"ok": ok, "error": msg}), status=status, headers=_H)
+
+    ah = req.headers.get("Authorization", "")
+    if not ah.startswith("Bearer "):
+        return _rep(False, "Session expirée, reconnectez-vous.", 401)
+    try:
+        _get_db()
+        # check_revoked : un jeton émis AVANT un changement précédent est refusé.
+        decoded = auth.verify_id_token(ah[7:], check_revoked=True)
+    except Exception as e:
+        print(f"[change_password] jeton invalide : {e}")
+        return _rep(False, "Session expirée, reconnectez-vous.", 401)
+    uid = decoded.get("uid", "")
+    if time.time() - float(decoded.get("auth_time", 0)) > 300:
+        return _rep(False, "Confirmez votre mot de passe actuel.", 403)
+
+    try:
+        body = json.loads(req.get_data() or b"{}")
+    except Exception:
+        return _rep(False, "Requête invalide.", 400)
+    pwd = body.get("password")
+    if not isinstance(pwd, str) or len(pwd) < 8:
+        return _rep(False, "Le nouveau mot de passe doit faire au moins 8 caractères.", 400)
+    if len(pwd) > 128:
+        return _rep(False, "Mot de passe trop long (128 caractères maximum).", 400)
+
+    try:
+        auth.update_user(uid, password=pwd)
+    except Exception as e:
+        print(f"[change_password] update_user {uid} : {e}")
+        return _rep(False, "Changement impossible, réessayez ou écrivez à nicolas@mystrow.fr.", 500)
+    try:
+        ref = _get_db().collection("licenses").document(uid)
+        if ref.get().exists:
+            ref.update({"password": firestore.DELETE_FIELD,
+                        "password_changed_at": firestore.SERVER_TIMESTAMP})
+    except Exception as e:
+        # Le mot de passe EST changé ; seule la copie en clair est restée :
+        # « oublié » renverrait l'ancien. On le journalise pour corriger à la main.
+        print(f"[change_password] ⚠ copie en clair non effacée pour {uid} : {e}")
+    print(f"[change_password] uid={uid} mot de passe changé")
+    return _rep(True)
 
 
 # ===========================================================================
@@ -6176,6 +6479,8 @@ def boitier_enregistrer(req: https_fn.Request) -> https_fn.Response:
                 renvoie le boîtier existant (created: false), sans rien changer.
     event    : {"evt": "maj firmware"|"test dmx"|..., "firmware", ...} →
                 ajouté à `history` d'un boîtier connu.
+    reoffre  : {"months": 0|2|12} → change l'offre d'un boîtier connu PAS
+                encore activé (409 "activated" sinon) et bouge le stock.
     """
     _H = {"Content-Type": "application/json"}
 
@@ -6230,6 +6535,35 @@ def boitier_enregistrer(req: https_fn.Request) -> https_fn.Response:
                             "flashed_utc": float(body.get("flashed_utc") or now)})
             existant.reference.set(maj, merge=True)
             return _rep({"ok": True})
+
+        if action == "reoffre":
+            # Boîtier préparé dans la mauvaise offre (1 an au lieu de sans
+            # licence, ou l'inverse) : tant qu'aucun client ne l'a activé, la
+            # licence n'est lue qu'à l'activation, on peut donc la changer.
+            if not existant:
+                return _rep({"ok": False, "error": "unknown"}, 404)
+            try:
+                months = int(body.get("months"))
+            except (TypeError, ValueError):
+                months = -1
+            if months not in _FAN_OFFRES:
+                return _rep({"ok": False, "error": "bad_months"}, 400)
+            d = existant.to_dict() or {}
+            if d.get("activated_uid"):
+                return _rep({"ok": False, "error": "activated"}, 409)
+            avant = int(d.get("months") or 0)
+            if avant != months:
+                lib = lambda m: "sans licence" if m == 0 else ("1 an" if m == 12 else f"{m} mois")
+                existant.reference.set({
+                    "months": months, "batch": f"DMY-{months}M",
+                    "history": firestore.ArrayUnion(
+                        [_evt(f"offre {lib(avant)} → {lib(months)}", now)])}, merge=True)
+                _stock_fanny_bouger(db, **{_STOCK_PILE_OFFRE[avant]: -1,
+                                           _STOCK_PILE_OFFRE[months]: 1})
+                print(f"[boitier_enregistrer] {nom_poste} : {existant.id} "
+                      f"{lib(avant)} → {lib(months)}")
+                d.update({"months": months, "batch": f"DMY-{months}M"})
+            return _rep({"ok": True, **_fan_vue(existant.id, d)})
 
         if action != "register":
             return _rep({"ok": False, "error": "bad_action"}, 400)
@@ -6440,7 +6774,8 @@ def boitier_expeditions(req: https_fn.Request) -> https_fn.Response:
 
         if action == "expedier":
             order_id = str(body.get("order_id") or "").strip()
-            if not re.fullmatch(r"MS-[A-Za-z0-9]{4,40}", order_id):
+            # Tirets permis : les commandes créées à la main (MS-DEMO-MSC-…) en ont.
+            if not re.fullmatch(r"MS-[A-Za-z0-9-]{4,40}", order_id):
                 return _rep({"ok": False, "error": "bad_order"}, 400)
             ref = db.collection("boitier_commandes").document(order_id)
             cmd = ref.get().to_dict() or {}
@@ -6548,7 +6883,8 @@ def _boitier_relance_due(lic: dict, months: int, now: float) -> tuple[int, int] 
 
 
 def _email_boitier_relance(email: str, expiry_ts: float, days_left: int,
-                           months: int, dernier: bool, lang: str = "fr") -> None:
+                           months: int, dernier: bool, lang: str = "fr",
+                           uid: str = "") -> None:
     date = _fmt_date(expiry_ts, lang)
     # Les UTM AVANT l'ancre : après un `#`, ils feraient partie du fragment
     # (GA4 ne les voit pas, et l'ancre `#formules` ne correspond plus).
@@ -6556,6 +6892,13 @@ def _email_boitier_relance(email: str, expiry_ts: float, days_left: int,
     url  = (f"{base}?utm_source=mystrow&utm_medium=email"
             f"&utm_campaign=relance_boitier_{months}m"
             f"{'#' + ancre if ancre else ''}")
+    # Passerelle mise en avant (04/12/2026) : 12 mois → à vie 199 € ;
+    # 1-2 mois → abonnement annuel. La page des formules reste en lien
+    # secondaire (`url_alt`).
+    vie = months > 3
+    url_alt = url
+    url = _lien_passerelle(_URL_PASSAGE_VIE if vie else _URL_ABO_ANNUEL, email, uid,
+                           utm=f"relance_boitier_{months}m_{'vie' if vie else 'annuel'}")
     en = lang == "en"
     if en:
         quand = "tomorrow" if days_left <= 1 else f"in {days_left} days"
@@ -6576,11 +6919,15 @@ def _email_boitier_relance(email: str, expiry_ts: float, days_left: int,
             "unite":  "day left" if days_left <= 1 else "days left",
             "fin":    f"Ends on {date}",
             "texte":  (f"{intro}The license included with your interface ends on "
-                       f"<b style=\"color:#f4f1e8\">{date}</b>. Pick a plan before that "
-                       "date and your license is extended automatically, with no "
-                       "interruption."),
+                       f"<b style=\"color:#f4f1e8\">{date}</b>. "
+                       + ("Offer for 1-year licenses: switch to a <b style=\"color:#E2CE16\">"
+                          "lifetime license for only 199 €</b>, paid once, no subscription, "
+                          "updates included." if vie else
+                          "Switch to the <b style=\"color:#E2CE16\">yearly plan</b> before that "
+                          "date and your license carries on with no interruption.")),
             "formules": ("Monthly", "Yearly", "Lifetime"),
-            "cta":    "Choose my plan",
+            "cta":    "Go lifetime for 199 €" if vie else "Switch to yearly",
+            "alt":    "Or see all plans",
             "mail_t": "Pay with the same email address",
             "mail_d": ("That is what links your payment to your account. With "
                        "another address, a new account would be created."),
@@ -6610,11 +6957,15 @@ def _email_boitier_relance(email: str, expiry_ts: float, days_left: int,
             "unite":  "jour restant" if days_left <= 1 else "jours restants",
             "fin":    f"Fin le {date}",
             "texte":  (f"{intro}La licence livrée avec votre boîtier se termine le "
-                       f"<b style=\"color:#f4f1e8\">{date}</b>. Choisissez une formule "
-                       "avant cette date : votre licence est prolongée "
-                       "automatiquement, sans aucune coupure."),
+                       f"<b style=\"color:#f4f1e8\">{date}</b>. "
+                       + ("Offre réservée aux licences 1 an : passez à la <b style=\"color:#E2CE16\">"
+                          "licence à vie pour seulement 199 €</b>, payée une fois, sans abonnement, "
+                          "mises à jour incluses." if vie else
+                          "Passez à l'<b style=\"color:#E2CE16\">abonnement annuel</b> avant cette "
+                          "date : votre licence continue, sans aucune coupure.")),
             "formules": ("Mensuelle", "Annuelle", "À vie"),
-            "cta":    "Choisir ma formule",
+            "cta":    "Passer à vie pour 199 €" if vie else "Passer à l'année",
+            "alt":    "Ou voir toutes les formules",
             "mail_t": "Payez avec la même adresse email",
             "mail_d": ("C'est elle qui relie le paiement à votre compte. Avec une "
                        "autre adresse, un nouveau compte serait créé."),
@@ -6625,6 +6976,7 @@ def _email_boitier_relance(email: str, expiry_ts: float, days_left: int,
             "auto":   "Cet email est envoyé automatiquement, merci de ne pas y répondre.",
             "slogan": "Logiciel de contrôle lumière professionnel",
         }
+    t["url_alt"] = url_alt
     html = _relance_boitier_html(t, titre, days_left, email, url, dernier, lang)
     _send_email(email, subject, html, lang=lang, raise_on_error=True,
                 full_html=True)
@@ -6701,6 +7053,7 @@ def _relance_boitier_html(t: dict, titre: str, days_left: int, email: str,
       <a href="{url}" style="display:inline-block;padding:16px 38px;font:700 18px {cond};
         letter-spacing:2px;text-transform:uppercase;color:{BG};text-decoration:none">{t["cta"]} &rarr;</a>
     </td></tr></table>
+  {f'<div style="padding-top:12px;font:14px {body}"><a href="{t["url_alt"]}" style="color:{MUT};text-decoration:underline">{t["alt"]}</a></div>' if t.get("url_alt") else ""}
 </td></tr>
 
 <tr><td style="padding:24px 32px 0">
@@ -6757,7 +7110,7 @@ def _run_boitier_relances(now: float | None = None, dry_run: bool = False) -> li
             continue
         try:
             _email_boitier_relance(email, until, days_left, months,
-                                   palier == min(paliers), lang)
+                                   palier == min(paliers), lang, uid=doc.id)
         except Exception as e:
             print(f"[relance] ÉCHEC {email} (J-{palier}) : {e}")
             ligne["erreur"] = str(e)

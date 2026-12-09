@@ -47,7 +47,8 @@ from core import (fmt_time, media_icon, MIDI_AVAILABLE, rgb_to_akai_velocity,
                   WEB_PREFIX, is_web_entry, web_url,
                   MEDIA_EXTENSIONS_FILTER, apply_special_block, ComboSansMolette,
                   MediaClock, make_precise_timer, TIMELINE_FRAME_MS,
-                  GOBO_SLOT_NAMES, GOBO_SLOT_ICONS, GOBO_SLOT_COUNT)
+                  GOBO_SLOT_NAMES, GOBO_SLOT_ICONS, GOBO_SLOT_COUNT,
+                  live_gobo_reference, live_gobo_tiles)
 from i18n import tr, tr_name
 
 
@@ -700,6 +701,15 @@ class _MovTile(QFrame):
             fm.elidedText(self._title_full, Qt.ElideRight,
                           max(10, self._title_lbl.width())))
 
+    def set_content(self, icon: str, label: str):
+        """Change pictogramme et titre (tuiles de gobo : suivent la vraie roue)."""
+        self._icon_lbl.setText(icon)
+        self._title_full = label
+        self.setToolTip(label)
+        fm = QFontMetrics(self._title_lbl.font())
+        self._title_lbl.setText(
+            fm.elidedText(label, Qt.ElideRight, max(10, self._title_lbl.width())))
+
     def set_state(self, selected: bool, playing: bool):
         """Met à jour l'apparence selon l'état (idle / selected / playing)."""
         if playing:
@@ -1230,6 +1240,7 @@ class LiveModePanel(QWidget):
         self._active_special   = None       # None | 'strobe' | 'strobe_couleur' | 'fixe_blanc'
         self._passage_speed    = 50         # vitesse du passage (1-100)
         self._gobo_pool        = {0}         # set de slots sélectionnés (comme _movement_patterns)
+        self._gobo_tile_count  = GOBO_SLOT_COUNT   # tuiles visibles (= gobos de la roue de référence)
         self._current_gobo     = 0          # slot actif en cours
         self._gobo_duration    = 40         # durée par gobo en % (0-100)
         self._gobo_rotation    = False      # rotation activée
@@ -3000,6 +3011,8 @@ class LiveModePanel(QWidget):
             if cur_label in ("MOUVEMENT", "GOBO") and not has_moving:
                 self._switch_effect_tab(1)
 
+        self._update_gobo_tiles(projectors)
+
         # ── Filtrage des couleurs ─────────────────────────────────────────
         if not hasattr(self, '_color_tiles'):
             return
@@ -3127,6 +3140,30 @@ class LiveModePanel(QWidget):
         vbox.addStretch()
         return w
 
+    def _update_gobo_tiles(self, projectors):
+        """Tuiles = gobos de la roue du modèle de lyre le plus présent.
+
+        Sans roue connue, les seize motifs symboliques (ce que dessinent les
+        plans). Les index du pool sont conservés tels quels (shows et réglages
+        enregistrés) ; les tuiles en trop sont seulement masquées.
+        """
+        if not hasattr(self, '_gobo_tiles'):
+            return
+        tiles = live_gobo_tiles(live_gobo_reference(projectors))
+        self._gobo_tile_count = max(1, len(tiles))
+        for i, tile in enumerate(self._gobo_tiles):
+            if i < len(tiles):
+                icon, name = tiles[i]
+                label = tr_name(name) if name in GOBO_SLOT_NAMES else name
+                tile.set_content(icon, label)
+                tile.setVisible(True)
+            else:
+                tile.setVisible(False)
+        if self._current_gobo >= self._gobo_tile_count:
+            visibles = [i for i in self._gobo_pool if i < self._gobo_tile_count]
+            self._current_gobo = min(visibles) if visibles else 0
+        self._refresh_gobo_tiles()
+
     def _on_gobo_slot(self, idx: int):
         if idx in self._gobo_pool:
             if len(self._gobo_pool) <= 1:
@@ -3170,8 +3207,13 @@ class LiveModePanel(QWidget):
 
     @property
     def gobo_pool(self) -> list:
-        """Slots gobo sélectionnés, triés."""
-        return sorted(self._gobo_pool)
+        """Slots gobo sélectionnés ET visibles, triés.
+
+        Un slot masqué (roue plus courte que le pool enregistré) reste dans le
+        réglage mais ne joue pas : il n'enverrait qu'un doublon du dernier gobo.
+        """
+        pool = sorted(i for i in self._gobo_pool if i < self._gobo_tile_count)
+        return pool or [0]
 
     @property
     def current_gobo(self) -> int:
@@ -3733,6 +3775,178 @@ _SEQ_MENU_SS = """
 """
 
 
+class _PlaylistIcon(QWidget):
+    """Pictogramme MyStrow : un projecteur qui éclaire une note de musique.
+
+    Dessiné et non en émoji : sur Mac, les émojis passent par Apple Color
+    Emoji (gros pictos colorés) et l'écran vide n'aurait pas la même allure
+    que sur PC. Au survol d'un glisser-déposer, le faisceau s'intensifie.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(64, 60)
+        self.highlight = False
+
+    def paintEvent(self, _ev):
+        from PySide6.QtGui import QPainter, QPen, QLinearGradient, QPolygonF, QRadialGradient
+        from PySide6.QtCore import QRectF, QPointF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        cyan, violet = QColor("#00d4ff"), QColor("#aa77ff")
+
+        # Halo au sol
+        halo = QRadialGradient(QPointF(32, 53), 26)
+        c = QColor(cyan); c.setAlpha(90 if self.highlight else 45)
+        halo.setColorAt(0, c); c2 = QColor(cyan); c2.setAlpha(0); halo.setColorAt(1, c2)
+        p.setPen(Qt.NoPen); p.setBrush(halo)
+        p.drawEllipse(QRectF(6, 46, 52, 14))
+
+        # Faisceau : dégradé cyan → violet, de plus en plus transparent
+        beam = QLinearGradient(32, 10, 32, 56)
+        b1 = QColor(cyan); b1.setAlpha(170 if self.highlight else 110)
+        b2 = QColor(violet); b2.setAlpha(25 if self.highlight else 10)
+        beam.setColorAt(0, b1); beam.setColorAt(1, b2)
+        p.setBrush(beam)
+        p.drawPolygon(QPolygonF([QPointF(27, 11), QPointF(37, 11),
+                                 QPointF(56, 54), QPointF(8, 54)]))
+
+        # Projecteur (corps + lyre)
+        p.setPen(QPen(QColor("#cfcfcf" if self.highlight else "#9a9a9a"), 2))
+        p.setBrush(QColor("#1a1a1a"))
+        p.drawArc(QRectF(21, 0, 22, 14), 0, 180 * 16)
+        p.drawRoundedRect(QRectF(25, 2, 14, 10), 2, 2)
+
+        # Note de musique dans le faisceau
+        note = QColor("#ffffff") if self.highlight else QColor("#e8e8e8")
+        p.setPen(Qt.NoPen); p.setBrush(note)
+        p.drawEllipse(QRectF(22, 38, 9, 7))
+        p.drawEllipse(QRectF(35, 35, 9, 7))
+        p.setPen(QPen(note, 2))
+        p.drawLine(QPointF(30, 41), QPointF(30, 25))
+        p.drawLine(QPointF(43, 38), QPointF(43, 22))
+        p.setPen(QPen(note, 3.5))
+        p.drawLine(QPointF(30, 25.5), QPointF(43, 22.5))
+        p.end()
+
+
+class _PlaylistEmptyState(QWidget):
+    """Écran d'accueil d'une playlist vide (façon Premiere Pro).
+
+    Posé sur le viewport de la table, il n'est visible que tant qu'il n'y a
+    aucune ligne. Il accepte lui-même le glisser-déposer (sinon le drop
+    tomberait sur lui et non sur la table) et s'allume au survol.
+    """
+
+    def __init__(self, seq, parent):
+        super().__init__(parent)
+        self._seq = seq
+        self.setAcceptDrops(True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setObjectName("seqEmptyState")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(6)
+        lay.addStretch(1)
+
+        # Icône retirée (demande Nicolas 03/12) : le titre suffit. L'objet reste,
+        # caché, pour le surlignage au survol (_set_highlight).
+        self._icon = _PlaylistIcon(self)
+        self._icon.hide()
+
+        self._title = QLabel(tr("seq_empty_state_title"))
+        self._title.setAlignment(Qt.AlignCenter)
+        self._title.setStyleSheet("color: #e0e0e0; font-size: 13px; font-weight: bold; background: transparent;")
+        lay.addWidget(self._title)
+
+        self._msg = QLabel(tr("seq_empty_state_msg"))
+        self._msg.setAlignment(Qt.AlignCenter)
+        self._msg.setWordWrap(True)
+        self._msg.setStyleSheet("color: #999; font-size: 11px; background: transparent;")
+        lay.addWidget(self._msg)
+        lay.addSpacing(6)
+
+        self._btn = QPushButton(tr("seq_empty_state_btn"))
+        self._btn.setCursor(Qt.PointingHandCursor)
+        self._btn.setMinimumWidth(150)
+        self._btn.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            " stop:0 #00d4ff, stop:1 #aa77ff); color: #0a0a0a; border: none;"
+            " border-radius: 6px; padding: 7px 18px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            " stop:0 #4ae0ff, stop:1 #c49cff); }"
+            "QPushButton:pressed { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            " stop:0 #00aacc, stop:1 #8855dd); }")
+        self._btn.clicked.connect(seq.add_files_dialog)
+        lay.addWidget(self._btn, 0, Qt.AlignHCenter)
+        lay.addSpacing(4)
+
+        # « Ne plus afficher » : sous le bouton, discret. Coché → l'écran disparaît
+        # tout de suite et pour de bon (~/.mystrow_playlist_hint.json).
+        from PySide6.QtWidgets import QCheckBox
+        self._hide_chk = QCheckBox(tr("seq_empty_state_hide"))
+        self._hide_chk.setCursor(Qt.PointingHandCursor)
+        self._hide_chk.setStyleSheet(
+            "QCheckBox { color: #777; font-size: 11px; background: transparent; spacing: 5px; }"
+            "QCheckBox:hover { color: #999; }"
+            "QCheckBox::indicator { width: 11px; height: 11px; border: 1px solid #555;"
+            " border-radius: 2px; background: #111; }"
+            "QCheckBox::indicator:checked { background: #00d4ff; border-color: #00d4ff; }")
+        self._hide_chk.toggled.connect(self._on_hide_toggled)
+        lay.addWidget(self._hide_chk, 0, Qt.AlignHCenter)
+
+        lay.addStretch(1)
+        self._set_highlight(False)
+
+    _PREF_FILE = Path.home() / ".mystrow_playlist_hint.json"
+
+    @classmethod
+    def is_dismissed(cls):
+        try:
+            import json
+            return bool(json.loads(cls._PREF_FILE.read_text(encoding="utf-8")).get("hide_empty_state"))
+        except Exception:
+            return False
+
+    def _on_hide_toggled(self, checked):
+        if not checked:
+            return
+        try:
+            import json
+            self._PREF_FILE.write_text(json.dumps({"hide_empty_state": True}), encoding="utf-8")
+        except Exception:
+            pass
+        self._seq._update_empty_state()
+
+    def _set_highlight(self, on):
+        border = "2px dashed #00d4ff" if on else "2px dashed transparent"
+        bg = "#0b1a1f" if on else "#0a0a0a"
+        self.setStyleSheet(f"#seqEmptyState {{ background: {bg}; border: {border}; border-radius: 6px; }}")
+        self._icon.highlight = on
+        self._icon.update()
+
+    def dragEnterEvent(self, ev):
+        if ev.mimeData().hasUrls():
+            self._set_highlight(True)
+            ev.acceptProposedAction()
+        else:
+            ev.ignore()
+
+    def dragMoveEvent(self, ev):
+        if ev.mimeData().hasUrls():
+            ev.acceptProposedAction()
+        else:
+            ev.ignore()
+
+    def dragLeaveEvent(self, ev):
+        self._set_highlight(False)
+
+    def dropEvent(self, ev):
+        self._set_highlight(False)
+        self._seq._on_drop(ev)
+
+
 class Sequencer(QFrame):
     """Sequenceur de medias avec gestion des sequences lumiere"""
 
@@ -3991,6 +4205,15 @@ class Sequencer(QFrame):
             }
         """)
 
+        # Écran d'accueil quand la playlist est vide (icône + Importer)
+        self._empty_state = _PlaylistEmptyState(self, self.table.viewport())
+        self.table.viewport().installEventFilter(self)
+        _m = self.table.model()
+        _m.rowsInserted.connect(lambda *_: self._update_empty_state())
+        _m.rowsRemoved.connect(lambda *_: self._update_empty_state())
+        _m.modelReset.connect(self._update_empty_state)
+        self._update_empty_state()
+
         self.content_stack.addWidget(self.table)         # index 0
         self.content_stack.addWidget(self._live_scroll) # index 1
         layout.addWidget(self.content_stack)
@@ -3999,6 +4222,24 @@ class Sequencer(QFrame):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_ui_state)
         self.timer.start(200)
+
+    def _update_empty_state(self):
+        """Montre l'écran d'accueil seulement si la playlist n'a aucune ligne."""
+        es = getattr(self, "_empty_state", None)
+        if es is None:
+            return
+        es.setGeometry(self.table.viewport().rect())
+        es.setVisible(self.table.rowCount() == 0 and not es.is_dismissed())
+        if es.isVisible():
+            es.raise_()
+
+    def eventFilter(self, obj, ev):
+        # Filtre posé uniquement sur le viewport de la table : suit sa taille.
+        from PySide6.QtCore import QEvent
+        es = getattr(self, "_empty_state", None)
+        if es is not None and obj is self.table.viewport() and ev.type() == QEvent.Resize:
+            es.setGeometry(obj.rect())
+        return super().eventFilter(obj, ev)
 
     def _toggle_live(self, checked):
         """Active / désactive le mode LIVE"""

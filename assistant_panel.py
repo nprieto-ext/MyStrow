@@ -424,7 +424,7 @@ _WINDOWS = {
     "monitor": ("open_dmx_monitor",), "tablet": ("_start_tablet_server",), "ia": ("show_ia_lumiere_config",),
     "akai": ("_open_akai_layout_editor",), "shortcuts": ("show_shortcuts_dialog",), "obs": ("_open_obs_dialog",),
     "vmix": ("_open_vmix_dialog",), "gamepad": ("_open_gamepad_dialog",), "news": ("_open_whats_new",),
-    "tutorials": ("_show_tutorials_dialog",),
+    "tutorials": ("_open_tutorials",),
 }
 
 

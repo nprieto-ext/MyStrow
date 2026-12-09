@@ -3035,7 +3035,28 @@ window.updateScene = function(projectors, _anim) {
     }
 
     // ── Faisceaux ────────────────────────────────────────────────────
-    if (lvl > 0.03) {
+    // « Ampoule déco » : un PAR réglé à 0 % de faisceau (colonne « Faisc. »)
+    // n'émet plus rien dans la scène - ni cône, ni tache, ni halo au sol, ni
+    // lumière ponctuelle. Il ne reste que sa face allumée et un petit éclat.
+    // C'est ce qui rend jouables les décors à centaines de sources (boules
+    // d'un sapin, guirlandes) : 260 PAR « normaux », c'étaient 260 cônes
+    // raymarchés et 260 PointLight, la 3D tombait à quelques images/s.
+    const _deco = !isMH && (p.beam_gain ?? 1.0) <= 0.001;
+    if (_deco) {
+      obj.cVol.visible = false;
+      obj.pool.visible = obj.halo.visible = false;
+      obj.ptLight.visible = false;
+      obj._fx = null;
+      if (lvl > 0.03) {
+        obj.lensGlow.visible = _flags.fixtures;
+        obj.lensGlow.position.set(lensX, lensY, lensZ);
+        obj.lensGlow.scale.setScalar((0.18 + 0.22 * lvl) * (p.fixture_scale ?? 1.0) * 4.0);
+        obj.lensGlow.material.color.copy(_colBuf);
+        obj.lensGlow.material.opacity = Math.min(1.0, (0.45 + 0.55 * lvl) * window.glowGain);
+      } else {
+        obj.lensGlow.visible = false;
+      }
+    } else if (lvl > 0.03) {
       // WASH (PAR LED) vs BEAM (lyre spot). Un PAR est une nappe large et
       // douce SANS cœur défini ; une lyre est un faisceau serré et punchy.
       const isWash = p.fixture_type === 'PAR LED';

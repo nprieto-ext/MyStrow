@@ -3612,6 +3612,10 @@ class LightTrack(QWidget):
         self.lockable      = True    # faux pour l'Audio (rien à protéger)
         self._hdr_hover    = None    # 'lock' quand la souris est dessus
         self.row_hidden    = False   # oeil : masquée de la timeline (vue seule)
+        # Flèche de repli : posée par l'éditeur sur une piste de GROUPE qui a des
+        # pistes « un projecteur seul » sous elle. Un clic replie le paquet.
+        self.foldable      = False
+        self.folded        = False
 
         self._normal_min_height = 100 if name == "Audio" else 60
         # Densité de la timeline (menu Affichage → Hauteur des lignes) : 1.0 =
@@ -3727,9 +3731,10 @@ class LightTrack(QWidget):
         les pistes ajoutées, jamais sur la première : c'est elle que chargent
         les montages existants et que vise le code par son nom.
         """
+        pre = ['fold'] if getattr(self, 'foldable', False) else []
         fam, pistes = self._multi_family()
         if not fam or self not in pistes:
-            return []
+            return pre
         maxi = getattr(self.parent_editor,
                        '_MAX_EFFECT_TRACKS' if fam == 'effect'
                        else '_MAX_SEQUENCE_TRACKS', 8)
@@ -3738,7 +3743,7 @@ class LightTrack(QWidget):
             actions.append('add')
         if pistes.index(self) > 0:
             actions.append('del')
-        return actions
+        return pre + actions
 
     def _header_rects(self, offset):
         """{'lock': QRect, 'add'/'del': QRect} en coordonnées widget.
@@ -3782,7 +3787,7 @@ class LightTrack(QWidget):
         if icone:
             self._paint_lock(painter, r)
         gauche_actions = offset + self.HEADER_W - 10
-        for key in ('add', 'del'):
+        for key in ('fold', 'add', 'del'):
             if key in rects:
                 self._paint_header_action(painter, rects[key], key)
                 gauche_actions = min(gauche_actions, rects[key].left())
@@ -3909,6 +3914,21 @@ class LightTrack(QWidget):
         sa cible.
         """
         survol = (self._hdr_hover == key)
+        if key == 'fold':
+            # Chevron : ▾ paquet déplié, ▸ paquet replié.
+            col = self.LOCK_HOVER if survol else self.LOCK_IDLE
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(col, max(1.4, r.width() * 0.12), Qt.SolidLine,
+                                Qt.RoundCap, Qt.RoundJoin))
+            cx, cy = r.center().x(), r.center().y()
+            m = max(3, int(r.width() * 0.26))
+            if self.folded:
+                painter.drawPolyline([QPoint(cx - m // 2, cy - m), QPoint(cx + m // 2, cy),
+                                      QPoint(cx - m // 2, cy + m)])
+            else:
+                painter.drawPolyline([QPoint(cx - m, cy - m // 2), QPoint(cx, cy + m // 2),
+                                      QPoint(cx + m, cy - m // 2)])
+            return
         col = ((self.ADD_HOVER if survol else self.ADD_IDLE) if key == 'add'
                else (self.DEL_HOVER if survol else self.DEL_IDLE))
         if survol:
@@ -3930,12 +3950,12 @@ class LightTrack(QWidget):
             painter.drawLine(cx + m, cy - m, cx - m, cy + m)
 
     def header_hit(self, x, y):
-        """'lock', 'add', 'del' si le point touche l'icône, sinon None."""
+        """'lock', 'fold', 'add', 'del' si le point touche l'icône, sinon None."""
         offset = self._scroll_offset()
         if not (offset <= x < offset + self.HEADER_W) or self.height() < 18:
             return None
         rects = self._header_rects(offset)
-        for key in ('add', 'del'):
+        for key in ('fold', 'add', 'del'):
             if key in rects and rects[key].adjusted(-3, -3, 3, 3).contains(int(x), int(y)):
                 return key
         if not self.lockable:
@@ -3998,6 +4018,8 @@ class LightTrack(QWidget):
             cle = ('lt_hdr_add_effect' if fam == 'effect' else 'lt_hdr_add_sequence') \
                 if zone == 'add' else 'lt_hdr_del_track'
             QToolTip.showText(QCursor.pos(), tr(cle), self)
+        elif zone == 'fold':
+            QToolTip.showText(QCursor.pos(), tr('lt_hdr_fold'), self)
         off = self._scroll_offset()
         self.update(QRect(off, 0, self.HEADER_W, self.height()))
 
@@ -4681,6 +4703,12 @@ print(json.dumps(waveform))
                 self.run_header_action(zone)
                 event.accept()
                 return
+            if zone == 'fold':
+                ed = self.parent_editor
+                if hasattr(ed, 'toggle_group_fold'):
+                    ed.toggle_group_fold(self.name)
+                event.accept()
+                return
 
         # Piste verrouillée : rien de ce qui suit ne doit pouvoir la modifier.
         # On laisse passer le clic droit (menu, donc « Déverrouiller ») et le
@@ -5019,7 +5047,12 @@ print(json.dumps(waveform))
                 global_pos = event.globalPosition().toPoint()
                 new_target = None
                 for track in self.parent_editor.tracks:
-                    if not self._cross_compatible(track):
+                    # Piste cachée (oeil, paquet de projecteurs replié) : un
+                    # widget masqué garde sa DERNIÈRE géométrie, il « recouvre »
+                    # donc encore les lignes qui ont pris sa place à l'écran.
+                    # Sans ce filtre, un bloc glissé sur sa propre piste partait
+                    # sur une piste projecteur invisible - il semblait effacé.
+                    if not track.isVisible() or not self._cross_compatible(track):
                         continue
                     local_y = track.mapFromGlobal(global_pos).y()
                     if 0 <= local_y <= track.height():

@@ -8,13 +8,14 @@ import copy
 import time as _time
 from collections import Counter
 from i18n import tr, tr_name
-from core import (projector_selection_keys, ComboSansMolette, cw_slot_for_color,
+from core import (PRISM_ON_DMX, projector_selection_keys, ComboSansMolette, cw_slot_for_color,
                   rest_pantilt, mount_is_hung, pantilt_offset,
                   fixture_motor_only,
                   CW_DEFAULT_SLOTS, cw_slot_at as _cw_slot_at,
                   color_wheel_display_color, fixture_projects_gobo,
                   GOBO_SLOT_NAMES, GOBO_SLOT_ICONS, GOBO_SLOT_COUNT,
                   gobo_slot_index, gobo_slot_dmx, gobo_display_slot,
+                  effect_channel_value,
                   emitted_brightness,
                   FX_MACHINE_TYPES, fixture_is_fx_machine, fixture_is_pyro,
                   strobe_speed_from_dmx, displayed_strobe_speed,
@@ -42,7 +43,7 @@ import pixel_map_panel as _pixel_map_panel
 # ─────────────────────────────────────────────────────────────────────────────
 # Motifs de gobo de la tache au sol
 # ─────────────────────────────────────────────────────────────────────────────
-def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
+def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col, rot_deg=0.0):
     """Dessine le motif du slot `slot` dans la tache au sol d'une lyre.
 
     ⚠️ CES SEIZE MOTIFS SONT DESSINES DEUX FOIS. Ici au QPainter, et au canvas
@@ -64,6 +65,10 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
 
     `ox`/`oy` sont le centre de la tache dans le repere DEJA translate et pivote
     par l'appelant (l'axe y descend le long du faisceau).
+
+    `rot_deg` : rotation du gobo (canal `Gobo1Rot`), appliquee dans le disque
+    normalise puis re-etiree a l'ellipse - le motif tourne « a plat » au sol
+    comme en 3D, au lieu de pivoter l'ellipse elle-meme.
     """
     if slot <= 0:
         return
@@ -88,6 +93,27 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
 
     center = QPoint(int(ox), int(oy))
 
+    # Ombre portée par les parties PLEINES du gobo (Anneau, Feuillage,
+    # Breakup...) : la 3D perce du noir dans un disque éclairé, le 2D fait pareil
+    # en assombrissant la tache déjà peinte.
+    shadow = QColor(0, 0, 0, 200)
+
+    def _fill_norm(path, color):
+        """Remplit `path`, tracé en coordonnées normalisées -1..1 (comme le
+        canvas 3D, rayon 1), étiré à l'ellipse de la tache."""
+        painter.save()
+        painter.translate(float(ox), float(oy))
+        painter.scale(float(iw), float(ih))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(color))
+        painter.drawPath(path)
+        painter.restore()
+
+    def _disc(r, cx=0.0, cy=0.0):
+        p = QPainterPath()
+        p.addEllipse(QPointF(cx, cy), r, r)
+        return p
+
     # ⚠️ Decoupe a l'ellipse d'impact - l'equivalent du `destination-in` qui
     # termine `_createGoboTexture` en 3D. Sans elle, la barre, l'etoile, le
     # vitrail et les triangles (traces jusqu'au rayon 1,0) debordaient de la
@@ -97,6 +123,12 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
     _clip.addEllipse(QPointF(ox, oy), float(iw), float(ih))
     painter.save()
     painter.setClipPath(_clip, Qt.IntersectClip)
+    if rot_deg and iw > 0 and ih > 0:
+        painter.translate(float(ox), float(oy))
+        painter.scale(float(iw), float(ih))
+        painter.rotate(rot_deg)
+        painter.scale(1.0 / iw, 1.0 / ih)
+        painter.translate(-float(ox), -float(oy))
     _set_pen()
 
     if slot == 1:        # Barre - une seule fente en travers du faisceau
@@ -108,8 +140,9 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
         painter.setBrush(Qt.NoBrush)
         painter.drawLine(_pt(-0.92, 0.0), _pt(0.92, 0.0))
 
-    elif slot == 2:      # Anneau
-        painter.drawEllipse(center, iw * 3 // 4, max(1, ih * 3 // 4))
+    elif slot == 2:      # Anneau - comme la 3D : couronne pleine 0,52 → 1
+        _fill_norm(_disc(1.0), col)
+        _fill_norm(_disc(0.52), shadow)
 
     elif slot == 3:      # Logo MyStrow
         # Anneau coupe en deux par l'encoche verticale, plus la hampe. Les
@@ -123,39 +156,52 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
         painter.drawArc(rect, 104 * 16, 152 * 16)    # moitie gauche
         painter.drawLine(_pt(0.0, -0.55), _pt(0.0, 0.02))
 
-    elif slot == 4:      # Etoile 4 branches
-        for a in (45, 135, 225, 315):
-            rad = math.radians(a)
-            painter.drawLine(center, _pt(math.cos(rad), math.sin(rad)))
+    elif slot == 4:      # Etoile 4 branches - pleine, pointes en diagonale
+        star = QPolygonF()
+        for i in range(8):
+            a = (i / 8.0) * 2 * math.pi - math.pi / 4
+            rr = 1.0 if i % 2 == 0 else 0.32
+            star.append(QPointF(math.cos(a) * rr, math.sin(a) * rr))
+        path = QPainterPath()
+        path.addPolygon(star)
+        path.closeSubpath()
+        _fill_norm(path, col)
 
     elif slot == 5:      # Gouttes
         _fill_blobs(_GOBO_DROPS)
 
-    elif slot == 6:      # Trois cercles
-        _rr = max(1, iw // 4)
+    elif slot == 6:      # Trois cercles - disques pleins, comme la 3D
+        path = QPainterPath()
         for i in range(3):
-            rad = math.radians(90 + i * 120)
-            painter.drawEllipse(_pt(math.cos(rad) * 0.5, math.sin(rad) * 0.5),
-                                _rr, max(1, ih // 3))
+            a = (i / 3.0) * 2 * math.pi - math.pi / 2
+            path.addPath(_disc(0.28, math.cos(a) * 0.52, math.sin(a) * 0.52))
+        _fill_norm(path, col)
 
     elif slot == 7:      # Feuillage
-        # ⚠️ Polarite INVERSEE par rapport a la 3D, qui perce des ombres dans un
-        # disque plein. Ici la tache est deja peinte : on ne peut qu'ajouter du
-        # clair par-dessus. Meme compromis assume que le breakup (slot 10) -
-        # illisible de toute facon a quinze pixels de large.
-        for ux, uy, ang in _GOBO_LEAVES:
-            rad = math.radians(ang)
-            dx, dy = math.cos(rad) * 0.24, math.sin(rad) * 0.24
-            painter.drawLine(_pt(ux - dx, uy - dy), _pt(ux + dx, uy + dy))
+        # Même polarité que la 3D : disque éclairé PERCÉ d'ombres de feuilles
+        # (mêmes ellipses que `_createGoboTexture`).
+        _fill_norm(_disc(1.0), col)
+        for ux, uy, rx, ry, rot in _GOBO_LEAVES:
+            painter.save()
+            painter.translate(float(ox), float(oy))
+            painter.scale(float(iw), float(ih))
+            painter.translate(ux, uy)
+            painter.rotate(math.degrees(rot))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(shadow))
+            painter.drawEllipse(QPointF(0.0, 0.0), rx, ry)
+            painter.restore()
 
-    elif slot == 8:      # Trois palmes (helice)
+    elif slot == 8:      # Trois palmes (helice) - trois pétales pleins
         for i in range(3):
-            rad = math.radians(90 + i * 120)
-            painter.drawLine(center,
-                             _pt(math.cos(rad) * 0.85, math.sin(rad) * 0.85))
-            painter.drawLine(_pt(math.cos(rad) * 0.85, math.sin(rad) * 0.85),
-                             _pt(math.cos(rad + 0.9) * 0.55,
-                                 math.sin(rad + 0.9) * 0.55))
+            painter.save()
+            painter.translate(float(ox), float(oy))
+            painter.scale(float(iw), float(ih))
+            painter.rotate(i * 120.0)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(col))
+            painter.drawEllipse(QPointF(0.0, -0.45), 0.28, 0.40)
+            painter.restore()
 
     elif slot == 9:      # Vitrail
         # Moins de facettes qu'en 3D (4/6/8 au lieu de 5/8/11) et un trait plus
@@ -173,12 +219,16 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
                 painter.drawLine(_pt(math.cos(a) * r0, math.sin(a) * r0),
                                  _pt(math.cos(a) * r1, math.sin(a) * r1))
 
-    elif slot == 10:     # Breakup (eclats disperses)
-        for a, d in ((20, 0.8), (95, 0.55), (165, 0.85), (240, 0.6), (310, 0.75)):
-            rad = math.radians(a)
-            painter.drawLine(_pt(math.cos(rad) * d * 0.45,
-                                 math.sin(rad) * d * 0.45),
-                             _pt(math.cos(rad) * d, math.sin(rad) * d))
+    elif slot == 10:     # Breakup - disque percé de six secteurs sombres
+        _fill_norm(_disc(1.0), col)
+        cuts = QPainterPath()
+        for st in (0.05, 0.22, 0.40, 0.58, 0.75, 0.90):
+            # Canvas : angle compté en sens horaire (y vers le bas) ; Qt compte
+            # en sens trigonométrique, d'où le signe moins.
+            cuts.moveTo(0.0, 0.0)
+            cuts.arcTo(QRectF(-1.0, -1.0, 2.0, 2.0), -st * 360.0, -0.06 * 360.0)
+            cuts.closeSubpath()
+        _fill_norm(cuts, shadow)
 
     elif slot == 11:     # Spirale
         path = QPainterPath()
@@ -212,9 +262,10 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col):
                                           _rot(0.38, -0.34),
                                           _rot(-0.38, -0.34)]))
 
-    elif slot == 14:     # Bull's-eye
-        painter.drawEllipse(center, iw * 3 // 4, max(1, ih * 3 // 4))
-        painter.drawEllipse(center, max(1, iw // 3), max(1, ih // 3))
+    elif slot == 14:     # Bull's-eye - couronne 0,68 → 1 + point central 0,30
+        _fill_norm(_disc(1.0), col)
+        _fill_norm(_disc(0.68), shadow)
+        _fill_norm(_disc(0.30), col)
 
     elif slot == 15:     # Nuages
         _fill_blobs(_GOBO_CLOUDS)
@@ -231,10 +282,13 @@ _GOBO_DROPS = (
     (0.49, 0.54, 0.14), (-0.72, -0.14, 0.09), (0.22, -0.18, 0.08),
 )
 
-# Feuilles : (x, y, angle du trait en degres).
+# Feuilles (ombres) : (x, y, demi-axe x, demi-axe y, rotation en radians) -
+# mêmes valeurs que le `case 7` de `_createGoboTexture`.
 _GOBO_LEAVES = (
-    (-0.35, -0.46, 34), (0.41, -0.36, -29), (0.09, 0.04, 11),
-    (-0.51, 0.26, -46), (0.45, 0.41, 52), (-0.09, 0.63, -17),
+    (-0.35, -0.46, 0.34, 0.15, 0.6), (0.41, -0.36, 0.30, 0.14, -0.5),
+    (0.09, 0.04, 0.38, 0.15, 0.2), (-0.51, 0.26, 0.26, 0.12, -0.8),
+    (0.45, 0.41, 0.32, 0.14, 0.9), (-0.09, 0.63, 0.28, 0.12, -0.3),
+    (0.63, 0.01, 0.20, 0.09, 1.2), (-0.69, -0.13, 0.18, 0.08, 0.3),
 )
 
 _GOBO_CLOUDS = (
@@ -3024,7 +3078,11 @@ class FixtureCanvas(QWidget):
                 # la valeur ne doit ni dessiner de motif ni assombrir le cone
                 # (`haze_alpha`/`alpha_src` ci-dessous en dependent aussi).
                 # Meme porte qu'en 3D - cf. `core.fixture_projects_gobo`.
-                gobo_val = getattr(proj, 'gobo', 0)
+                # Valeur posee par un effet « Canal » d'abord, comme la 3D
+                # (`Plan3DWebWindow._to_data`) : sans ca, pendant un effet de
+                # gobo, les deux plans montraient deux motifs differents.
+                gobo_val = effect_channel_value(proj, 'Gobo1',
+                                                getattr(proj, 'gobo', 0)) or 0
                 # Forme choisie dans la calibration de la roue si elle existe,
                 # sinon découpage symbolique - cf. `core.gobo_display_slot`.
                 gobo_idx = (gobo_display_slot(proj, gobo_val)
@@ -3090,8 +3148,14 @@ class FixtureCanvas(QWidget):
                 if gobo_idx > 0:
                     pat_col = QColor(fill_color)
                     pat_col.setAlpha(160)
+                    # Rotation continue, valeur DMX = vitesse : meme loi
+                    # que la 3D (`animate()`, 2,4 rad/s a 255).
+                    _grv = effect_channel_value(
+                        proj, 'Gobo1Rot', getattr(proj, 'gobo_rotation', 0)) or 0
+                    _grot = (math.degrees(_time.time() * (_grv / 255.0) * 2.4)
+                             % 360.0) if _grv > 0 else 0.0
                     _draw_gobo_pattern(painter, gobo_idx, 0, beam_len, iw, ih,
-                                       pat_col)
+                                       pat_col, _grot)
 
                 painter.restore()
             if ftype == "Laser":
@@ -8491,7 +8555,7 @@ class PlanDeFeu(QFrame):
                     prism_on_btn.setStyleSheet(_SS_BTN_ON if is_on else _SS_BTN_OFF)
 
                 prism_off_btn.clicked.connect(lambda: _prism_update(0))
-                prism_on_btn.clicked.connect(lambda: _prism_update(64))
+                prism_on_btn.clicked.connect(lambda: _prism_update(PRISM_ON_DMX))
                 prism_sli.valueChanged.connect(lambda v: (prism_val_lbl.setText(str(v)), _on_prism(v),
                     prism_off_btn.setStyleSheet(_SS_BTN_ON if v == 0 else _SS_BTN_OFF),
                     prism_on_btn.setStyleSheet(_SS_BTN_ON if v > 0 else _SS_BTN_OFF)))

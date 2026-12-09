@@ -7404,11 +7404,16 @@ class AdminPanel(QMainWindow):
         window = (f"{cycle_start.day} {_fr[cycle_start.month - 1]} → "
                   f"{last.day} {_fr[last.month - 1]}")
 
+        # Le coût par release a changé le 23/11 (2 → 3) : un cycle à cheval
+        # mélange les deux, « N signatures chacune » serait faux.
+        par_release = {esigner_sigs_for(d) for d in dates if cycle_start <= d < cycle_end}
+        detail = (f"{par_release.pop()} signatures chacune" if len(par_release) == 1
+                  else f"{used} signatures")
         self._rel_quota_label.setText(
             f"Signatures eSigner : <b style='color:{color};'>{used} / {quota}</b>"
             f" sur ce cycle &nbsp;<span style='color:{TEXT_DIM};'>"
             f"({releases} release{'s' if releases > 1 else ''}, "
-            f"{ESIGNER_SIGS_PER_RELEASE} signatures chacune - {window})</span>"
+            f"{detail} - {window})</span>"
         )
         self._rel_quota_bar.setVisible(True)
         self._rel_quota_bar.setValue(min(used, quota))
@@ -7416,6 +7421,22 @@ class AdminPanel(QMainWindow):
             f"QProgressBar {{ border:none; background:{BG_INPUT}; border-radius:3px; }}"
             f"QProgressBar::chunk {{ background:{color}; border-radius:3px; }}"
         )
+
+        if over:
+            cost = over * ESIGNER_EXTRA_SIG_COST
+            self._rel_quota_hint.setText(
+                f"Dépassement de {over} signature{'s' if over > 1 else ''} → ~{cost:.0f} $ "
+                f"sur ce cycle, report inclus. Nouveau cycle le {cycle_end.day} "
+                f"{_fr[cycle_end.month - 1]}".rstrip(".") + "."
+            )
+        else:
+            left = (quota + reserve - used) // ESIGNER_SIGS_PER_RELEASE
+            extra = (f", report de {reserve} signature{'s' if reserve > 1 else ''} inclus"
+                     if reserve else "")
+            self._rel_quota_hint.setText(
+                f"Encore {left} release{'s' if left > 1 else ''} avant dépassement{extra} "
+                f"(puis ~{ESIGNER_SIGS_PER_RELEASE * ESIGNER_EXTRA_SIG_COST:.0f} $ par release)."
+            )
 
     # ── Rattrapage Discord ────────────────────────────────────────────────────
     def _discord_announced_version(self):
@@ -7543,21 +7564,6 @@ class AdminPanel(QMainWindow):
             QMessageBox.warning(self, "Discord", f"Échec : {err}")
 
         _run_async(self, _envoyer, on_success=_fini, on_error=_rate)
-
-        if over:
-            cost = over * ESIGNER_EXTRA_SIG_COST
-            self._rel_quota_hint.setText(
-                f"Dépassement de {over} signature{'s' if over > 1 else ''} → ~{cost:.0f} $ "
-                f"sur ce cycle, report inclus."
-            )
-        else:
-            left = (quota + reserve - used) // ESIGNER_SIGS_PER_RELEASE
-            extra = (f", report de {reserve} signature{'s' if reserve > 1 else ''} inclus"
-                     if reserve else "")
-            self._rel_quota_hint.setText(
-                f"Encore {left} release{'s' if left > 1 else ''} avant dépassement{extra} "
-                f"(puis ~{ESIGNER_SIGS_PER_RELEASE * ESIGNER_EXTRA_SIG_COST:.0f} $ par release)."
-            )
 
     def _build_release_panel(self):
         """Page 2 : Release pipeline + Backup, intégrés directement dans l'onglet."""

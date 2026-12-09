@@ -11,13 +11,26 @@ fixture est virtuelle : rien ne sort en DMX (artnet_dmx la saute).
 Transport : WebSocket vers le relais (crowd/relay_server.py). Le relais horodate
 chaque état et le rediffuse ; les téléphones l'appliquent tous à la même heure.
 
+SHOW PRÉPARÉ (03/12/2026, pour des milliers de téléphones) : la lumière des
+zones de chaque titre de la playlist en « Play Lumière » est CALCULÉE à l'avance
+à partir de ses blocs, sans le jouer (light_compile.py : vrai moteur de MyStrow
+sur des copies des projecteurs), en tâche de fond, par petites tranches. Résultat
+= « bande » (25 images/s) gardée dans ~/.mystrow_light/bandes. À la session, les
+bandes partent au relais, les téléphones les téléchargent, et pendant le titre
+MyStrow n'envoie plus qu'un ordre « play » (position + heure serveur). Ce qui
+diffère de la bande (AKAI, noir, pad, état manuel…) part en direct par-dessus
+(o=1), puis « o0 ».
+
 Textes de l'appli : i18n.py (clés up_*). Page des téléphones : crowd/phone.html,
 dans la langue du téléphone de chaque spectateur.
 """
+import base64
+import hashlib
 import json
 import os
 import socket
 import threading
+import math
 import time
 import urllib.error
 import urllib.parse
@@ -51,6 +64,11 @@ QPushButton#primary { background: #00d4ff; color: #041014; border: none; font-si
 QPushButton#primary:hover { background: #33ddff; }
 QPushButton#pass { background: #ffd600; color: #111; border: none; font-weight: 800; }
 QPushButton#pass:hover { background: #ffe14d; }
+QPushButton#seg { padding: 6px 4px; font-size: 12px; font-weight: 700; }
+QPushButton#seg:checked { background: #ffd600; color: #111; border: none; }
+QSlider#jaugePass::groove:horizontal { height: 8px; border-radius: 4px; background: #2a2a2a; }
+QSlider#jaugePass::sub-page:horizontal { border-radius: 4px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22e5e5, stop:1 #ffd600); }
+QSlider#jaugePass::handle:horizontal { width: 20px; height: 20px; margin: -7px 0; border-radius: 10px; background: #ffd600; border: 2px solid #111; }
 QPushButton:disabled, QPushButton#primary:disabled { background: #161616; color: #4a4a4a; border: 1px solid #222; }
 QProgressBar { background: #262626; border: none; border-radius: 4px; }
 QProgressBar::chunk { background: #00d4ff; border-radius: 4px; }
@@ -73,6 +91,16 @@ def est_mystrow_up(proj) -> bool:
 
 
 FPS = 25
+# ── Show préparé ────────────────────────────────────────────────────────────
+DOSSIER_BANDES = Path.home() / ".mystrow_light" / "bandes"
+IMG_MS = 40                 # 25 images/s (même cadence que le relais / phone.html)
+ECART_SEUIL = 70            # écart de couleur (0-255) au-delà duquel le direct passe par-dessus
+ECART_TICKS = 3             # … pendant 3 images de suite (≈ 120 ms : évite les faux écarts aux coupes)
+OV_PERIODE_S = 0.1          # corrections : 10 par seconde au plus
+PLAY_RAPPEL_S = 3.0         # « play » renvoyé de temps en temps (arrivants, dérive)
+PLAY_DERIVE_MS = 150        # au-delà, saut dans le titre → nouveau « play »
+CALC_BUDGET_S = 0.008       # calcul des bandes : 8 ms par image de 40 ms au plus (le show passe d'abord)
+NOIR = [0, 0, 0, 255, 0]
 KEEPALIVE_S = 1.0
 SERVEUR_PROD = "https://live.mystrow.fr"   # Hetzner CPX02 Helsinki (37.27.153.144)
 URL_TICKET = "https://us-central1-mystrow-907be.cloudfunctions.net/up_ticket"
@@ -80,6 +108,68 @@ CAP_ESSAI, CAP_LICENCE = 1, 50   # essai = aperçu sur 1 téléphone (25/11/2026
 
 
 FICHIER_UP = Path.home() / ".mystrow_up.json"   # code du QR permanent (licence)
+
+
+def titre_id(sequence: dict, ctx: str, zones_idx: list) -> str:
+    """Identité d'un titre pour le show préparé : ses blocs + le contexte
+    (patch, mémoires, effets perso : light_compile.contexte) + les zones.
+    Un REC ou une mémoire modifiés → nouvel id → bande recalculée."""
+    brut = json.dumps({"c": sequence.get("clips") or [], "x": ctx, "z": zones_idx},
+                      sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha1(brut.encode("utf-8")).hexdigest()[:20]
+
+
+class Bande:
+    """Couleur des zones d'un titre, 25 images/s : [R, G, B, Strobe] par zone."""
+
+    def __init__(self, nz: int, data: bytes):
+        self.nz, self.data = nz, data
+        # Clé = hash du CONTENU (le relais la sert en cache immuable).
+        self.cle = hashlib.sha1(bytes([nz]) + data).hexdigest()[:16]
+
+    @property
+    def n(self) -> int:
+        return len(self.data) // (self.nz * 4)
+
+    def image(self, pos_ms: float) -> list:
+        i = max(0, int(pos_ms // IMG_MS))
+        if i >= self.n:
+            return [list(NOIR) for _ in range(self.nz)]
+        d, o = self.data, i * self.nz * 4
+        return [[d[o + 4 * j], d[o + 4 * j + 1], d[o + 4 * j + 2], 255, d[o + 4 * j + 3]]
+                for j in range(self.nz)]
+
+    @staticmethod
+    def fichier(tid: str) -> Path:
+        return DOSSIER_BANDES / f"{tid}.json"
+
+    def sauver(self, tid: str):
+        DOSSIER_BANDES.mkdir(parents=True, exist_ok=True)
+        tmp = self.fichier(tid).with_suffix(".tmp")
+        tmp.write_text(json.dumps({"v": 1, "nz": self.nz,
+                                   "d": base64.b64encode(self.data).decode()}), encoding="utf-8")
+        tmp.replace(self.fichier(tid))
+
+    @classmethod
+    def charger(cls, tid: str):
+        try:
+            j = json.loads(cls.fichier(tid).read_text(encoding="utf-8"))
+            b = cls(int(j["nz"]), base64.b64decode(j["d"]))
+            return b if b.n else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+
+def _ecart(live: list, ref: list) -> bool:
+    if len(live) != len(ref):
+        return True
+    for a, b in zip(live, ref):
+        if (a[4] >= 16) != (b[4] >= 16):
+            return True
+        k = a[3] / 255
+        if any(abs(a[c] * k - b[c]) > ECART_SEUIL for c in range(3)):
+            return True
+    return False
 
 
 def sid_fixe_memorise() -> str:
@@ -113,10 +203,43 @@ PASS_CAP = 500
 PASS_OFFRES = (   # (téléphones, prix affiché, Payment Link)
     (500, "99 €", "https://buy.stripe.com/bJefZ90WxgbKeNq04k08g0h"),
     (1000, "299 €", "https://buy.stripe.com/bJe28j9t34t27kY18o08g0i"),
+    # 03/12/2026 : grands pass, rendus possibles par le show préparé (light_compile).
+    (2500, "499 €", "https://buy.stripe.com/28E00b6gR9NmeNq6sI08g0l"),
+    (5000, "799 €", "https://buy.stripe.com/aFa14f5cN2kU0WA8AQ08g0m"),
+    (10000, "1 290 €", "https://buy.stripe.com/dRmaEP8oZ2kUaxaeZe08g0n"),
 )
 PASS_MAX = PASS_OFFRES[-1][0]
 URL_PASS = PASS_OFFRES[0][2]
 URL_PASS_SHOP = "https://mystrow.fr/shop#pass-light"
+
+
+URL_LICENCES = "https://mystrow.fr/shop#formules"
+CONTACT_PASS = "nicolas@mystrow.fr"
+
+# Jauge « combien de téléphones ? » : échelle log 20 → 15 000, comme pass-jauge.js du site.
+_JAUGE_MIN, _JAUGE_MAX = math.log(20), math.log(15000)
+
+
+def jauge_n2v(n: int) -> int:
+    return round((math.log(max(20, n)) - _JAUGE_MIN) / (_JAUGE_MAX - _JAUGE_MIN) * 1000)
+
+
+def jauge_v2n(v: int) -> int:
+    n = math.exp(_JAUGE_MIN + v / 1000 * (_JAUGE_MAX - _JAUGE_MIN))
+    pas = 5 if n < 100 else 10 if n < 1000 else 50 if n < 5000 else 100
+    return max(20, int(round(n / pas) * pas))
+
+
+def pass_pour(n: int):
+    """Plus petit pass qui couvre n téléphones ; None si n ≤ licence ou > plus gros pass."""
+    if n <= CAP_LICENCE or n > PASS_MAX:
+        return None
+    return next(o for o in PASS_OFFRES if o[0] >= n)
+
+
+def nb(n: int) -> str:
+    """10000 → « 10 000 » (espace fine insécable)."""
+    return f"{int(n):,}".replace(",", " ")
 
 
 def pass_cap() -> int:
@@ -259,6 +382,7 @@ class CrowdLink(QObject):
     refuse = Signal(str)               # session impossible (message)
     compte = Signal(int, int)          # connectés, plafond
     statut = Signal(str)
+    bandes_maj = Signal()              # un titre du show préparé vient d'être calculé
     _ticket_recu = Signal(int, str, int, str)   # gen, ticket, plafond, refus (depuis le fil)
 
     def __init__(self, window):
@@ -287,9 +411,28 @@ class CrowdLink(QObject):
         self._actif = False
         self._dernier = None
         self._dernier_envoi = 0.0
+        # Show préparé
+        from core import MediaClock
+        self._horloge = MediaClock()   # position lissée du média (comme la restitution REC)
+        self._bandes = {}              # titre_id → Bande | None (cache des fichiers)
+        self._ctx, self._ctx_t = "", -1e9   # light_compile.contexte, relu toutes les 2 s
+        self._tids = {}                # ligne → (instant, titre_id) : pas de hash à chaque image
+        self._calc = None              # (titre_id, nb zones, générateur) en cours
+        self._calc_t = 0.0
+        self._echecs = set()           # titres dont le calcul a échoué (pas de nouvel essai en boucle)
+        self._acquittees = set()       # clés de bandes que le relais a bien reçues
+        self._offset_srv = 0.0         # horloge du relais - la nôtre (ms)
+        self._meilleur_rtt = 1e9
+        self._pings, self._ping_t = 0, 0.0
+        self._play_cle, self._play_pos, self._play_t = "", 0.0, 0.0
+        self._ov, self._ov_t, self._n_ecart, self._n_ok = False, 0.0, 0, 0
+        # Le timer tourne TOUT LE TEMPS : il enregistre les titres même sans
+        # session (répétition à la maison), et n'envoie que si une session vit.
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)   # Coarse = 47 ms sous Windows → images perdues
         self._timer.setInterval(int(1000 / FPS))
         self._timer.timeout.connect(self._tick)
+        self._timer.start()
 
     # ── Config ──────────────────────────────────────────────────────────────
     def to_config(self) -> dict:
@@ -353,12 +496,210 @@ class CrowdLink(QObject):
         return 0
 
     def _tick(self):
-        z = self.zones() or [[0, 0, 0, 255, 0]]
+        try:
+            self._tick_interne()
+        except Exception as e:      # jamais d'exception dans un slot Qt (crash en plein show)
+            print(f"[MyStrow Light] tick : {e}")
+
+    def _tick_interne(self):
+        z = self.zones()
+        lec = self._lecture() if z else None
+        bande, pos = None, 0.0
+        if lec is not None:
+            row, sequence, brut, joue = lec
+            if joue:
+                pos = self._horloge.update(brut)
+                bande = self._bande(self._titre_id_ligne(row, sequence))
+            else:
+                self._horloge.reset()
+        else:
+            self._horloge.reset()
+        if z:
+            self._calculer(lec[0] if lec else None)
+        if not self._actif:
+            return
+        self._ping()
+        if (bande is not None and self.sid and bande.cle in self._acquittees
+                and bande.nz == len(z)):
+            self._jouer_bande(bande, pos, z)
+            return
+        self._sortir_bande()
+        z = z or [list(NOIR)]
         t = time.monotonic()
         if z == self._dernier and t - self._dernier_envoi < KEEPALIVE_S:
             return
         self._dernier, self._dernier_envoi = z, t
         self._poster({"t": "s", "z": z})
+
+    # ── Show préparé : lecture REC en cours ────────────────────────────────
+    def _lecture(self):
+        """(ligne, séquence, position brute ms, en lecture ?) du titre REC
+        Lumière en cours de restitution, sinon None."""
+        seq = getattr(self.window, "seq", None)
+        row = getattr(seq, "timeline_playback_row", None) if seq is not None else None
+        if row is None or row != getattr(seq, "current_row", -1):
+            return None
+        sequence = (getattr(seq, "sequences", None) or {}).get(row)
+        if not sequence or not sequence.get("clips"):
+            return None
+        if getattr(seq, "tempo_running", False):
+            return row, sequence, float(seq.tempo_elapsed), not getattr(seq, "tempo_paused", False)
+        from PySide6.QtMultimedia import QMediaPlayer
+        joue = seq.player_ui.player.playbackState() == QMediaPlayer.PlayingState
+        return row, sequence, float(seq._media_light_time()), joue
+
+    def _bande(self, tid: str):
+        if tid not in self._bandes:
+            self._bandes[tid] = Bande.charger(tid)
+        return self._bandes[tid]
+
+    # ── Show préparé : calcul des bandes ────────────────────────────────────
+    def zones_idx(self) -> list:
+        ps = getattr(self.window, "projectors", []) or []
+        return [i for i, p in enumerate(ps) if est_mystrow_up(p)][:MAX_ZONES_LIGHT]
+
+    def _contexte(self) -> str:
+        t = time.monotonic()
+        if t - self._ctx_t > 2.0:
+            self._ctx_t = t
+            try:
+                from light_compile import contexte
+                ctx = contexte(self.window)
+            except Exception as e:
+                print(f"[MyStrow Light] contexte : {e}")
+                ctx = self._ctx
+            if ctx != self._ctx:
+                self._ctx, self._tids = ctx, {}
+        return self._ctx
+
+    def _titre_id_ligne(self, row, sequence) -> str:
+        """titre_id d'une ligne de la playlist, recalculé au plus 1 fois/s."""
+        t = time.monotonic()
+        ctx = self._contexte()
+        vu = self._tids.get(row)
+        if vu is not None and t - vu[0] < 1.0:
+            return vu[1]
+        tid = titre_id(sequence, ctx, self.zones_idx())
+        self._tids[row] = (t, tid)
+        return tid
+
+    def _lignes_rec(self) -> list:
+        seq = getattr(self.window, "seq", None)
+        items = (getattr(seq, "sequences", None) or {}).items()
+        return sorted(((r, sq) for r, sq in items if isinstance(sq, dict) and sq.get("clips")),
+                      key=lambda kv: kv[0] if isinstance(kv[0], int) else 0)
+
+    def titres_playlist(self) -> list:
+        """titre_id des titres de la playlist qui ont un REC (show préparé)."""
+        out = []
+        for row, sq in self._lignes_rec():
+            tid = self._titre_id_ligne(row, sq)
+            if tid not in out:
+                out.append(tid)
+        return out
+
+    def etat_prepare(self) -> tuple:
+        """(titres prêts, titres REC dans la playlist)."""
+        if not self.zones_idx():
+            return 0, 0
+        tids = self.titres_playlist()
+        return sum(1 for t in tids if self._bande(t) is not None), len(tids)
+
+    def _calculer(self, row_en_cours):
+        """Avance le calcul des bandes manquantes, par tranches de CALC_BUDGET_S.
+        Priorité : le titre en cours, puis ceux qui suivent dans la playlist."""
+        t0 = time.monotonic()
+        if self._calc is None:
+            if t0 - self._calc_t < 1.0:
+                return
+            self._calc_t = t0
+            lignes = self._lignes_rec()
+            if row_en_cours is not None:
+                lignes.sort(key=lambda kv: (0 if kv[0] == row_en_cours else
+                                            1 if isinstance(kv[0], int) and kv[0] > row_en_cours else 2,
+                                            kv[0] if isinstance(kv[0], int) else 0))
+            zi = self.zones_idx()
+            for row, sq in lignes:
+                tid = self._titre_id_ligne(row, sq)
+                if tid not in self._echecs and self._bande(tid) is None:
+                    from light_compile import compiler
+                    self._calc = (tid, len(zi), compiler(self.window, sq, zi, self._strobe))
+                    break
+            if self._calc is None:
+                return
+        tid, nz, gen = self._calc
+        try:
+            while time.monotonic() - t0 < CALC_BUDGET_S:
+                res = next(gen)
+                if res is not None:
+                    break
+            else:
+                return
+        except Exception as e:
+            print(f"[MyStrow Light] bande non calculée : {e}")
+            res = b""
+        self._calc = None
+        if not res:
+            self._echecs.add(tid)
+            return
+        bande = Bande(nz, res)
+        try:
+            bande.sauver(tid)
+        except OSError as e:
+            print(f"[MyStrow Light] bande non sauvée : {e}")
+        self._bandes[tid] = bande
+        self.bandes_maj.emit()
+        if self._actif:
+            self._envoyer_bandes()
+
+    def _envoyer_bandes(self):
+        """Bandes des titres de la playlist → relais (ignorées s'il les a déjà)."""
+        for tid in self.titres_playlist():
+            b = self._bande(tid)
+            if b is not None and b.cle not in self._acquittees:
+                self._poster({"t": "seq", "k": b.cle, "nz": b.nz,
+                              "d": base64.b64encode(b.data).decode()})
+
+    def _srv_ms(self) -> float:
+        return time.time() * 1000 + self._offset_srv
+
+    def _ping(self):
+        """Synchro d'horloge avec le relais : 5 pings rapprochés, puis 1 / 5 s."""
+        t = time.monotonic()
+        if t - self._ping_t < (0.3 if self._pings < 5 else 5.0):
+            return
+        self._ping_t, self._pings = t, self._pings + 1
+        self._poster({"t": "p", "c": int(time.time() * 1000)})
+
+    def _jouer_bande(self, bande, pos: float, z: list):
+        t = time.monotonic()
+        if self._play_cle != bande.cle:
+            self._ov, self._n_ecart, self._n_ok = False, 0, 0
+            attendu = None
+        else:
+            attendu = self._play_pos + (t - self._play_t) * 1000
+        if attendu is None or abs(pos - attendu) > PLAY_DERIVE_MS or t - self._play_t > PLAY_RAPPEL_S:
+            self._poster({"t": "play", "k": bande.cle, "pos": int(pos), "ts": int(self._srv_ms())})
+            self._play_cle, self._play_pos, self._play_t = bande.cle, pos, t
+        # Corrections : le direct (AKAI, noir, pad…) passe par-dessus la bande.
+        if _ecart(z, bande.image(pos)):
+            self._n_ecart, self._n_ok = self._n_ecart + 1, 0
+        else:
+            self._n_ok, self._n_ecart = self._n_ok + 1, 0
+        if self._n_ecart >= ECART_TICKS:
+            if t - self._ov_t >= OV_PERIODE_S:
+                self._poster({"t": "s", "z": z, "o": 1})
+                self._ov, self._ov_t = True, t
+        elif self._ov and self._n_ok >= ECART_TICKS:
+            self._poster({"t": "o0"})
+            self._ov = False
+
+    def _sortir_bande(self):
+        """Plus de titre préparé en cours : retour au direct."""
+        if self._play_cle:
+            self._poster({"t": "play", "k": ""})
+            self._play_cle, self._ov = "", False
+            self._dernier = None          # renvoie l'état direct tout de suite
 
     def _poster(self, msg: dict):
         from PySide6.QtNetwork import QAbstractSocket
@@ -405,7 +746,6 @@ class CrowdLink(QObject):
 
     def _sur_refus(self, message: str):
         """Le fil réseau n'a pas eu de ticket : on arrête tout et on explique."""
-        self._timer.stop()
         self._actif = False
         self.sid = ""
         log = getattr(self.window, "_msg_log", None)
@@ -468,7 +808,6 @@ class CrowdLink(QObject):
         # dans le Python de MyStrow → ModuleNotFoundError).
         threading.Thread(target=lambda: self._ticket_recu.emit(gen, *obtenir_ticket(demarrage=True)),
                          name="crowd-ticket", daemon=True).start()
-        self._timer.start()
         # Filet : si rien n'est prêt au bout de 20 s, on le dit au lieu de rester muet.
         QTimer.singleShot(20000, lambda: self._verifier_demarrage(gen))
 
@@ -481,7 +820,6 @@ class CrowdLink(QObject):
     def stop(self, terminer=True):
         if not self._actif:
             return
-        self._timer.stop()
         if terminer:
             self._poster({"t": "stop"})
         ws = self._ws
@@ -542,7 +880,11 @@ class CrowdLink(QObject):
         if self._vivante(gen):
             self._essais = 0
             self._dernier = None            # renvoie l'état complet tout de suite
+            self._acquittees = set()
+            self._play_cle, self._ov = "", False
+            self._meilleur_rtt, self._pings, self._ping_t = 1e9, 0, 0.0
             self.statut.emit(tr("up_connecte_srv"))
+            self._envoyer_bandes()
 
     def _sur_deconnecte(self, gen: int, ws):
         if not self._vivante(gen) or ws is not self._ws:
@@ -575,6 +917,19 @@ class CrowdLink(QObject):
                 self.session_prete.emit(self.sid)
         elif m.get("t") == "n":
             self.compte.emit(int(m.get("n", 0)), int(m.get("cap", 0)))
+        elif m.get("t") == "seq_ok":
+            self._acquittees.add(str(m.get("k") or ""))
+        elif m.get("t") == "p":
+            # Synchro d'horloge : on garde l'échange au plus court aller-retour.
+            maintenant = time.time() * 1000
+            try:
+                rtt = maintenant - float(m.get("c"))
+                srv = float(m.get("s"))
+            except (TypeError, ValueError):
+                return
+            if 0 <= rtt and (rtt <= self._meilleur_rtt * 1.2 or rtt < 60):
+                self._meilleur_rtt = min(self._meilleur_rtt, rtt)
+                self._offset_srv = srv + rtt / 2 - maintenant
 
 
 class QrPleinEcran(QWidget):
@@ -712,6 +1067,14 @@ class CrowdDialog(QDialog):
         self.btn_patch = QPushButton(tr("up_ajout_patch"))
         self.btn_patch.clicked.connect(self._ajouter_au_patch)
         zl.addWidget(self.btn_patch)
+        # Show préparé : titres REC déjà enregistrés (cf. docstring du module).
+        lp = QHBoxLayout()
+        self.prep = QLabel()
+        self.prep.setObjectName("petit")
+        self.prep.setWordWrap(True)
+        self.prep.setToolTip(tr("up_prep_tip"))
+        lp.addWidget(self.prep, 1)
+        zl.addLayout(lp)
         droite.addWidget(cz)
 
         cp = QFrame()
@@ -741,28 +1104,60 @@ class CrowdDialog(QDialog):
         pal.setContentsMargins(16, 12, 16, 12)
         pal.setSpacing(6)
         pal.addWidget(self._rubrique(tr("up_rub_pass"), "#ffd600"))
-        self.info_pass = QLabel(tr("up_pass_pitch", n=PASS_MAX))
+        self.info_pass = QLabel(tr("up_pass_pitch", n=nb(PASS_MAX)))
         self.info_pass.setObjectName("petit")
         self.info_pass.setWordWrap(True)
         pal.addWidget(self.info_pass)
-        # Deux offres côte à côte : 500 et 1000 téléphones.
+        # 06/12/2026 : jauge comme sur le site (page MyStrow Light, pass-jauge.js) :
+        # curseur logarithmique 20 → 15 000 téléphones, pass + usage + prix en
+        # direct, paliers cliquables ; ≤ 50 = inclus dans la licence, > 10 000 = contact.
+        from PySide6.QtWidgets import QSlider
         self.btns_pass = QWidget()
-        bp = QHBoxLayout(self.btns_pass)
-        bp.setContentsMargins(0, 0, 0, 0)
-        bp.setSpacing(8)
-        for n, prix, _ in PASS_OFFRES:
-            b = QPushButton(tr("up_btn_pass", n=n, prix=prix))
-            b.setObjectName("pass")
-            b.setToolTip(tr("up_btn_pass_tip"))
-            b.setProperty("n_pass", n)
-            b.clicked.connect(self._acheter_pass)
-            bp.addWidget(b)
+        bl = QVBoxLayout(self.btns_pass)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(6)
+        tete = QHBoxLayout()
+        tete.addWidget(QLabel(tr("up_pass_choix")), 1)
+        self.jauge_n = QLabel()
+        self.jauge_n.setStyleSheet("font-size:22px; font-weight:800; color:#ffffff;")
+        tete.addWidget(self.jauge_n)
+        bl.addLayout(tete)
+        self.curseur = QSlider(Qt.Horizontal)
+        self.curseur.setObjectName("jaugePass")
+        self.curseur.setRange(0, 1000)
+        self.curseur.setPageStep(50)
+        self.curseur.valueChanged.connect(self._curseur_bouge)
+        bl.addWidget(self.curseur)
+        bp = QHBoxLayout()
+        bp.setSpacing(6)
+        self._chips = []
+        for n, _prix, _ in PASS_OFFRES:
+            ch = QPushButton(nb(n))
+            ch.setObjectName("seg")
+            ch.setCheckable(True)
+            ch.setProperty("n_pass", n)
+            ch.clicked.connect(self._chip_clique)
+            self._chips.append(ch)
+            bp.addWidget(ch)
+        bl.addLayout(bp)
+        self.pass_resume = QLabel()
+        self.pass_resume.setStyleSheet("font-weight:800; color:#ffd600; font-size:14px;")
+        bl.addWidget(self.pass_resume)
+        ligne = QHBoxLayout()
+        self.pass_usage = QLabel()
+        self.pass_usage.setObjectName("petit")
+        self.pass_usage.setWordWrap(True)
+        ligne.addWidget(self.pass_usage, 1)
+        self.btn_acheter = QPushButton(tr("up_pass_acheter"))
+        self.btn_acheter.setObjectName("pass")
+        self.btn_acheter.clicked.connect(self._acheter_pass)
+        ligne.addWidget(self.btn_acheter)
+        bl.addLayout(ligne)
+        self._n_pass = PASS_CAP
+        self._n_jauge = 800
         pal.addWidget(self.btns_pass)
-        self.pass_plus = QLabel(tr("up_pass_plus", n=PASS_MAX))
-        self.pass_plus.setObjectName("petit")
-        self.pass_plus.setTextFormat(Qt.RichText)
-        self.pass_plus.setOpenExternalLinks(True)
-        pal.addWidget(self.pass_plus)
+        self.curseur.setValue(jauge_n2v(self._n_jauge))
+        self._jauge_afficher(self._n_jauge)
         droite.addWidget(cpass)
         droite.addStretch(1)
         corps.addLayout(droite, 1)
@@ -790,6 +1185,8 @@ class CrowdDialog(QDialog):
         link.qr_connu.connect(self._maj)
         link.compte.connect(self._compte)
         link.statut.connect(self._statut)
+        link.bandes_maj.connect(self._prep_maj)
+        self._prep_maj()
         self._zones_maj()
         self._maj()
         if not link.actif:
@@ -828,6 +1225,17 @@ class CrowdDialog(QDialog):
             self.btn_patch.setText(tr("up_ajout_patch"))
         # 3 zones au maximum : plus rien à ajouter
         self.btn_patch.setVisible(n < MAX_ZONES_LIGHT)
+
+    def _prep_maj(self):
+        n, total = self.link.etat_prepare()
+        self.prep.setText(tr("up_prep_etat", n=n, total=total) if total else tr("up_prep_aucun"))
+        self.prep.setStyleSheet("color:#22c55e" if total and n == total else "color:#a8a8a8")
+        if total and n < total:
+            QTimer.singleShot(1500, self._prep_maj_si_ouvert)   # calcul en cours : on suit
+
+    def _prep_maj_si_ouvert(self):
+        if self.isVisible():
+            self._prep_maj()
 
     def _ajouter_au_patch(self):
         """Ouvre le patch DMX directement sur l'ajout de la fixture MyStrow Light."""
@@ -875,7 +1283,7 @@ class CrowdDialog(QDialog):
         elif etat_pass == "dispo":
             self.info_pass.setText(tr("up_pass_dispo", n=pass_cap()))
         else:
-            self.info_pass.setText(tr("up_pass_pitch", n=PASS_MAX))
+            self.info_pass.setText(tr("up_pass_pitch", n=nb(PASS_MAX)))
         self.btns_pass.setVisible(etat_pass == "")
         if refus in _CLES_REFUS:
             self.info_qr.setText("⚠ " + message_refus(refus))
@@ -916,11 +1324,50 @@ class CrowdDialog(QDialog):
         self.accept()
         self.link.ouvrir_qr()
 
+    def _curseur_bouge(self, v: int):
+        self._jauge_afficher(jauge_v2n(v))
+
+    def _chip_clique(self):
+        n = int(self.sender().property("n_pass") or PASS_CAP)
+        self.curseur.blockSignals(True)
+        self.curseur.setValue(jauge_n2v(n))
+        self.curseur.blockSignals(False)
+        self._jauge_afficher(n)
+
+    def _jauge_afficher(self, n: int):
+        """Même logique que pass-jauge.js du site : n téléphones → pass adapté."""
+        self._n_jauge = n
+        self.jauge_n.setText(f"{nb(n)} {tr('up_jauge_unit')}")
+        offre = pass_pour(n)
+        for ch in self._chips:
+            ch.setChecked(offre is not None and ch.property("n_pass") == offre[0])
+        if offre is None and n <= CAP_LICENCE:
+            self.pass_resume.setText(tr("up_jauge_incl"))
+            self.pass_usage.setText(tr("up_jauge_incl_u", n=CAP_LICENCE))
+            self.btn_acheter.setText(tr("up_jauge_incl_btn"))
+            self.btn_acheter.setToolTip("")
+        elif offre is None:
+            self.pass_resume.setText(tr("up_jauge_plus", n=nb(PASS_MAX)))
+            self.pass_usage.setText(tr("up_jauge_plus_u"))
+            self.btn_acheter.setText(tr("up_jauge_plus_btn"))
+            self.btn_acheter.setToolTip(CONTACT_PASS)
+        else:
+            self._n_pass = offre[0]
+            self.pass_resume.setText(tr("up_jauge_pass", n=nb(offre[0]), prix=offre[1]))
+            self.pass_usage.setText(tr(f"up_usage_{offre[0]}"))
+            self.btn_acheter.setText(tr("up_pass_acheter"))
+            self.btn_acheter.setToolTip(tr("up_btn_pass_tip"))
+
     def _acheter_pass(self):
-        """Paiement Stripe du pass événement (500 ou 1000), rattaché au compte connecté."""
+        """Paiement Stripe du pass événement choisi, rattaché au compte connecté."""
         import webbrowser
-        n = int(self.sender().property("n_pass") or PASS_CAP) if self.sender() else PASS_CAP
-        webbrowser.open(url_achat_pass(n))
+        n = getattr(self, "_n_jauge", self._n_pass)
+        if n <= CAP_LICENCE:
+            webbrowser.open(URL_LICENCES)
+        elif n > PASS_MAX:
+            webbrowser.open("mailto:" + CONTACT_PASS)
+        else:
+            webbrowser.open(url_achat_pass(self._n_pass))
 
     def done(self, r):
         self.link.qr_auto = True     # fenêtre fermée : le QR plein écran reprend la main

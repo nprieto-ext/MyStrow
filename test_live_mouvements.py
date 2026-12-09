@@ -155,6 +155,8 @@ class FauxFxSrc:
 
 class FauxMoteur:
     _elapsed_ms = 0
+    _trimmed_ms = 0
+    show_ms     = property(lambda self: self._elapsed_ms + self._trimmed_ms)
     _bpm        = 120.0
     midi_paused = False
     _rms_history = None

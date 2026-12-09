@@ -134,6 +134,16 @@ try:
 except Exception:
     pass
 
+# Traductions des boutons standard Qt (Oui/Non/Annuler) : cf. main._install_qt_translator.
+try:
+    import PySide6 as _PS2
+    for _lg in ('fr', 'de', 'es', 'it', 'ja', 'pt_BR'):
+        _qm = os.path.join(os.path.dirname(_PS2.__file__), 'translations', f'qtbase_{_lg}.qm')
+        if os.path.exists(_qm):
+            datas += [(_qm, 'qt_translations')]
+except Exception:
+    pass
+
 IS_MAC = sys.platform == 'darwin'
 icon_file = 'mystrow.icns' if (IS_MAC and os.path.exists('mystrow.icns')) else 'mystrow.ico'
 

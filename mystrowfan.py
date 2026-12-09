@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -38,7 +39,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 
 import boitier_init as bi
 
-VERSION = "1.1.4"
+VERSION = "1.1.6"
 PROJECT_ID = "mystrow-907be"
 API_URL = f"https://us-central1-{PROJECT_ID}.cloudfunctions.net/boitier_enregistrer"
 EXPE_URL = f"https://us-central1-{PROJECT_ID}.cloudfunctions.net/boitier_expeditions"
@@ -290,6 +291,9 @@ class Moteur(bi.Initialiseur):
                 self._serveur("event", usb_id=usb_id, evt="maj firmware",
                               firmware=fw, firmware_sha=self.fw_sha,
                               flashed_utc=flash_utc)
+            if not rep.get("activated") and rep["months"] != self.months:
+                self._proposer_changement(p.device, usb_id, rep)
+                return
             etat = ("vendu" if rep.get("activated") else
                     "dans la nature" if rep.get("seen") else "en stock")
             detail = (f"{bi.libelle_offre(rep['months'])} · enregistré le "
@@ -348,6 +352,37 @@ class Moteur(bi.Initialiseur):
             self._fixer("info", "Déjà enregistré", "", numero=numero)
         self._attendre_debranchement(p.device)
 
+    def _proposer_changement(self, port: str, usb_id: str, rep: dict):
+        """Boîtier déjà préparé dans une autre offre que celle choisie en haut :
+        on propose de le basculer (1 an → sans licence, sans licence → 2 mois…)."""
+        avant, apres = bi.libelle_offre(rep["months"]), bi.libelle_offre(self.months)
+        self._fixer("changer", f"Déjà enregistré en « {avant} »",
+                    f"Tu as choisi « {apres} » en haut. Le passer en « {apres} » ?",
+                    numero=rep["serial"], bouton=f"⇄  Passer en {apres}")
+        while True:
+            r = self._attendre_reponse({"changer", "rejouer"}, port)
+            if r == "parti":
+                self._etat("attente", "Branche un boîtier", self._offre_txt())
+                return
+            if r == "rejouer":
+                self._etat("rejoue", "Test DMX…", "Regarde le projecteur.")
+                self._jouer(port)
+                self.ui.etat.emit(self._dernier)
+                continue
+            break
+        months = self.months
+        rep2 = self._serveur("reoffre", usb_id=usb_id, months=months)
+        if rep2 is None:
+            return
+        bi.journaliser(f"offre {avant} -> {bi.libelle_offre(rep2['months'])}",
+                       rep2["serial"], usb_id, "", self.fw_sha, f"DMY-{rep2['months']}M",
+                       rep2["months"], "fan", time.time())
+        self._fixer("ok", "Offre changée !", f"{avant} → {bi.libelle_offre(rep2['months'])}"
+                    " · débranche-le", numero=rep2["serial"])
+        self.ui.ligne.emit(rep2["serial"], bi.libelle_offre(rep2["months"]),
+                           f"changé (avant : {avant})", VERT)
+        self._attendre_debranchement(port)
+
     def _serveur(self, action, **champs):
         """Appel au serveur ; en cas d'echec, l'operatrice reessaie ou debranche."""
         while True:
@@ -360,6 +395,8 @@ class Moteur(bi.Initialiseur):
             err = rep.get("error")
             msg = {"bad_key": "Clé du poste refusée : demande une nouvelle clé à Nicolas.",
                    "daily_cap": "Limite du jour atteinte (300 boîtiers).",
+                   "activated": "Ce boîtier est déjà activé par un client : "
+                                "son offre ne peut plus changer. Débranche-le.",
                    }.get(err, f"Le serveur ne répond pas ({err}). Vérifie Internet.")
             self.log(f"⚠ {action} : {err}")
             self._etat("erreur", "Problème de connexion", msg)
@@ -527,7 +564,11 @@ class Fenetre(QMainWindow):
         self.b_reessayer.setObjectName("jaune")
         self.b_pilote = QPushButton("Installer le pilote")
         self.b_pilote.setObjectName("jaune")
-        for b in (self.b_oui, self.b_non, self.b_rejouer, self.b_reessayer, self.b_pilote):
+        self.b_changer = QPushButton("⇄  Changer l'offre")
+        self.b_changer.setObjectName("jaune")
+        self.b_changer.clicked.connect(lambda: self._rep("changer"))
+        for b in (self.b_changer, self.b_oui, self.b_non, self.b_rejouer, self.b_reessayer,
+                  self.b_pilote):
             b.setCursor(Qt.PointingHandCursor)
             b.setMinimumHeight(52)
             bl.addWidget(b)
@@ -603,7 +644,7 @@ class Fenetre(QMainWindow):
         self.pastille.setText(texte)
 
     def _boutons(self, visibles: set):
-        for nom, b in (("oui", self.b_oui), ("non", self.b_non),
+        for nom, b in (("changer", self.b_changer), ("oui", self.b_oui), ("non", self.b_non),
                        ("rejouer", self.b_rejouer), ("reessayer", self.b_reessayer),
                        ("pilote", self.b_pilote)):
             b.setVisible(nom in visibles)
@@ -1150,8 +1191,11 @@ class Fenetre(QMainWindow):
         def _envoyer():
             if not b.isEnabled():
                 return
-            code = "".join(num.text().split()).upper()
-            if not code.isalnum() or not 6 <= len(code) <= 40:
+            # Un numéro collé depuis WhatsApp / un site traîne souvent des
+            # caractères invisibles (U+200E, U+202A…) : on ne garde que A-Z 0-9.
+            code = re.sub(r"[^A-Z0-9]", "", num.text().upper())
+            num.setText(code)
+            if not 6 <= len(code) <= 40:
                 QMessageBox.warning(self, "Expédition",
                                     "Vérifie le numéro de suivi (lettres et chiffres).")
                 return
@@ -1227,9 +1271,12 @@ class Fenetre(QMainWindow):
         self.lbl_detail.setText(e.get("detail", ""))
         self.lbl_numero.setText(e.get("numero", ""))
         couleurs = {"ok": VERT, "ko": ROUGE, "erreur": ROUGE, "pilote": ROUGE,
-                    "question": JAUNE}
+                    "question": JAUNE, "changer": JAUNE}
         self.lbl_etat.setStyleSheet(f"color:{couleurs.get(cle, 'white')};")
+        if e.get("bouton"):
+            self.b_changer.setText(e["bouton"])
         self._boutons({"question": {"oui", "non", "rejouer"},
+                       "changer": {"changer", "rejouer"},
                        "ok": {"rejouer"}, "info": {"rejouer"},
                        "erreur": {"reessayer"}, "pilote": {"pilote"}}.get(cle, set()))
         if cle == "attente":
