@@ -82,6 +82,9 @@ class IASettings:
         self._movement_speed    = 50
         self._movement_size     = 70
         self._movement_duration = 40
+        # FIXE : lyres immobiles sur leur position · SYNCHRO : sans décalage
+        self._movement_fixed    = False
+        self._movement_sync     = False
 
         # Couleurs
         # Meme defaut contraste que le panneau LIVE (cf. `sequencer.py`).
@@ -145,6 +148,14 @@ class IASettings:
     @property
     def movement_duration(self) -> int:
         return self._movement_duration
+
+    @property
+    def movement_fixed(self) -> bool:
+        return self._movement_fixed
+
+    @property
+    def movement_sync(self) -> bool:
+        return self._movement_sync
 
     def set_current_movement(self, key: str):
         """Appelé par le moteur quand il enchaîne sur le mouvement suivant.
@@ -309,6 +320,8 @@ class IASettings:
             'mov_speed':        self._movement_speed,
             'mov_size':         self._movement_size,
             'mov_duration':     self._movement_duration,
+            'mov_fixed':        self._movement_fixed,
+            'mov_sync':         self._movement_sync,
             'color_pool':       sorted(self._color_tile_pool),
             'color_current':    self._current_color,
             'color_duration':   self._color_duration,
@@ -351,6 +364,8 @@ class IASettings:
         s._movement_speed    = int(d.get('mov_speed', s._movement_speed))
         s._movement_size     = int(d.get('mov_size', s._movement_size))
         s._movement_duration = int(d.get('mov_duration', s._movement_duration))
+        s._movement_fixed    = bool(d.get('mov_fixed', s._movement_fixed))
+        s._movement_sync     = bool(d.get('mov_sync', s._movement_sync))
         s._color_tile_pool   = set(d.get('color_pool', s._color_tile_pool)) or {'rouge'}
         s._current_color     = d.get('color_current', s._current_color)
         s._color_duration    = int(d.get('color_duration', s._color_duration))
@@ -459,6 +474,8 @@ class IASettings:
             s._movement_speed    = panel.movement_speed
             s._movement_size     = panel.movement_size
             s._movement_duration = panel.movement_duration
+            s._movement_fixed    = bool(getattr(panel, 'movement_fixed', False))
+            s._movement_sync     = bool(getattr(panel, 'movement_sync', False))
             s._color_tile_pool   = set(panel.color_tile_pool) or {'rouge'}
             s._current_color     = panel.current_color_tile
             s._color_duration    = panel.color_duration

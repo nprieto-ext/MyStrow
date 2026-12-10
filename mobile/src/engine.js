@@ -522,7 +522,9 @@
    * `fixtures` = tout le patch, dans l'ordre : les machines à effet (fumée,
    * étincelles…) en sont retirées, comme sur le PC (core.fixture_is_fx_machine).
    */
-  function effectFrame(effect, allFixtures, t, shapes) {
+  // `tFree` = horloge libre des couches dont la case GÉN est décochée
+  // (`follow_master: false`) : elles ignorent le fader VIT (core.layer_time).
+  function effectFrame(effect, allFixtures, tMaster, shapes, tFree) {
     const layers = (effect && effect.layers) || [];
     const fixtures = allFixtures.filter((f) => !isFxMachine(f));
     const n = fixtures.length;
@@ -553,6 +555,7 @@
         if (/^[A-H]$/.test(preset) && proj.group !== preset) continue;
         if (groups.length && !groups.includes(proj.group)) continue;
 
+        const t = (ld.follow_master === false && tFree != null) ? tFree : tMaster;
         const speed = ld.speed ?? 50, size = ld.size ?? 100, spread = ld.spread ?? 0;
         const phase = (ld.phase ?? 0) / 100.0, fade = (ld.fade ?? 0) / 100.0;
         const direction = ld.direction ?? 1, forme = ld.forme || "Sinus";

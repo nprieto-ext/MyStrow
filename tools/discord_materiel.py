@@ -137,7 +137,7 @@ MESSAGES = [
     [
         {
             "author": {"name": "2 · Contrôleur MIDI - optionnel"},
-            "title": "⭐  AKAI APC mini mk2 - 89 €",
+            "title": "⭐  AKAI APC mini mk2 - 79 €",
             "url": SHOP,
             "color": YELLOW,
             "description": (

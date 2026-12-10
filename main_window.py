@@ -5868,6 +5868,7 @@ class MainWindow(QMainWindow):
         # générale, pour que bouger le fader FX change la CADENCE sans faire
         # sauter la position dans le cycle (cf. _update_effect_from_layers).
         self._effect_clock    = 0.0
+        self._effect_clock_free = 0.0   # couches « GÉN » décochées
         self._effect_clock_ts = None
         self._button_effect_configs = self._load_effect_assignments()  # {btn_idx: config_dict from editor}
         self._effect_library_configs = self._load_effect_library()    # {effect_name: config_dict}
@@ -10594,7 +10595,8 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
 
         CATS = ["Strobe / Flash", "Mouvement", "Ambiance", "Couleur", "Permut", "Spécial", "Lyre", "Personnalisés", "Mes Effets"]
-        for cat in CATS:
+        from effect_editor import effect_menu_categories
+        for cat in effect_menu_categories(CATS, all_effects):   # + catégories perso
             cat_effs = [e for e in all_effects if e.get("category") == cat]
             if not cat_effs:
                 continue
@@ -12143,7 +12145,8 @@ class MainWindow(QMainWindow):
             effect_menu.addSeparator()
 
             CATS = ["Strobe / Flash", "Mouvement", "Ambiance", "Couleur", "Spécial", "Personnalisés", "Mes Effets"]
-            for cat in CATS:
+            from effect_editor import effect_menu_categories
+            for cat in effect_menu_categories(CATS, all_effects):   # + catégories perso
                 cat_effs = [e for e in all_effects if e.get("category") == cat]
                 if not cat_effs:
                     continue
@@ -14144,6 +14147,8 @@ class MainWindow(QMainWindow):
 
         _CAT_KEYS = ["Strobe / Flash", "Mouvement", "Ambiance", "Couleur",
                      "Permut", "Lyre", "Spécial", "Personnalisés", "Mes Effets"]
+        from effect_editor import effect_menu_categories
+        _CAT_KEYS = effect_menu_categories(_CAT_KEYS, all_effects)   # + catégories perso
         cat_groups = []
         for cat in _CAT_KEYS:
             cat_effs = [e for e in all_effects if e.get("category") == cat]
@@ -14394,6 +14399,7 @@ class MainWindow(QMainWindow):
             # la 1re frame compte un dt nul : sinon l'effet démarrerait au temps
             # écoulé depuis le dernier effet.
             self._effect_clock    = 0.0
+            self._effect_clock_free = 0.0
             self._effect_clock_ts = None
             self.effect_timer.start(40)  # 25 fps pour les effets à couches
             return
@@ -14989,6 +14995,7 @@ class MainWindow(QMainWindow):
         saved_dir  = getattr(self, 'effect_direction', 1)
         saved_t0   = getattr(self, 'effect_t0', 0)
         saved_clk  = getattr(self, '_effect_clock', 0.0)
+        saved_clkf = getattr(self, '_effect_clock_free', 0.0)
         saved_cts  = getattr(self, '_effect_clock_ts', None)
 
         # ── Charger l'état de cet effet ──────────────────────────────────
@@ -15000,6 +15007,7 @@ class MainWindow(QMainWindow):
         self.effect_direction     = eff_data.get('direction', 1)
         self.effect_t0            = eff_data.get('t0', 0)
         self._effect_clock        = eff_data.get('clock', 0.0)
+        self._effect_clock_free   = eff_data.get('clock_free', 0.0)
         self._effect_clock_ts     = eff_data.get('clock_ts')
 
         # ── Exécuter un tick ─────────────────────────────────────────────
@@ -15026,6 +15034,7 @@ class MainWindow(QMainWindow):
         eff_data['direction'] = self.effect_direction
         eff_data['t0']        = self.effect_t0
         eff_data['clock']     = self._effect_clock
+        eff_data['clock_free'] = self._effect_clock_free
         eff_data['clock_ts']  = self._effect_clock_ts
 
         # ── Restaurer les variables d'instance ────────────────────────────
@@ -15037,6 +15046,7 @@ class MainWindow(QMainWindow):
         self.effect_direction     = saved_dir
         self.effect_t0            = saved_t0
         self._effect_clock        = saved_clk
+        self._effect_clock_free   = saved_clkf
         self._effect_clock_ts     = saved_cts
 
     # ------------------------------------------------------------------ #
@@ -15364,6 +15374,14 @@ class MainWindow(QMainWindow):
         self._effect_clock_ts = _now
         self._effect_clock    = getattr(self, '_effect_clock', 0.0) + _dt * _fader_mult
         t = self._effect_clock
+        # Horloge LIBRE : celle des couches dont la case GÉN est décochée. Même
+        # pas de temps, mais au multiplicateur FIXE du fader par défaut : ces
+        # couches ignorent fader FX, BPM et tap tempo (cf. core.layer_time).
+        from core import FREE_CLOCK_MULT, layer_time, layer_follows_master
+        self._effect_clock_free = (getattr(self, '_effect_clock_free', 0.0)
+                                   + _dt * FREE_CLOCK_MULT)
+        t_free = self._effect_clock_free
+        t_glob = t
 
         _LETTER_TO_GROUP = {"A": "face", "B": "lat", "C": "contre",
                             "D": "douche1", "E": "douche2", "F": "douche3",
@@ -15398,8 +15416,18 @@ class MainWindow(QMainWindow):
             if duration > 0:
                 fini = t_reel >= duration
             else:
-                cycle = effect_cycle_seconds(layers_dicts, n)
-                fini = (t >= cycle) if cycle > 0 else (t_reel >= 2.0)
+                # Chaque famille de couches sur SON horloge (case GÉN) : une
+                # couche libre a fini son tour en temps libre, pas en temps
+                # déformé par le fader.
+                _suit  = [l for l in layers_dicts if layer_follows_master(l)]
+                _libre = [l for l in layers_dicts if not layer_follows_master(l)]
+                c_m = effect_cycle_seconds(_suit, n)
+                c_f = effect_cycle_seconds(_libre, n)
+                if c_m > 0 or c_f > 0:
+                    fini = ((c_m <= 0 or t >= c_m)
+                            and (c_f <= 0 or t_free >= c_f))
+                else:
+                    fini = t_reel >= 2.0
             if fini:
                 if getattr(self, '_stacked_tick', None) is not None:
                     # Effet empilé (superposition) : ne couper QUE lui, le timer
@@ -15418,7 +15446,8 @@ class MainWindow(QMainWindow):
         if any(ld.get("attribute") == "Canal" for ld in layers_dicts):
             from core import channel_layer_outputs
             _chan_out = channel_layer_outputs(layers_dicts, self.projectors, t,
-                                              allowed_groups=allowed_groups)
+                                              allowed_groups=allowed_groups,
+                                              t_free=t_free)
             for _p in self.projectors:
                 _vals = _chan_out.get(id(_p))
                 if not _vals:
@@ -15447,7 +15476,7 @@ class MainWindow(QMainWindow):
         if any(ld.get("attribute") == "Dégradé" for ld in layers_dicts):
             from core import gradient_layer_outputs
             _grad_out = gradient_layer_outputs(layers_dicts, projectors,
-                                               self.projectors, t)
+                                               self.projectors, t, t_free=t_free)
 
         _mh_projs = [p for p in projectors if getattr(p, 'fixture_type', '') in ('Moving Head', 'Lyre', 'Laser')]
         _mh_idx   = {id(p): j for j, p in enumerate(_mh_projs)}
@@ -15593,6 +15622,9 @@ class MainWindow(QMainWindow):
                         r += _gc[0]; g += _gc[1]; b += _gc[2]
                     continue
 
+                # Case GÉN : horloge déformée par la vitesse générale, ou
+                # horloge libre si la couche « vit sa vie ».
+                t = layer_time(ld, t_glob, t_free)
                 speed     = ld.get("speed", 50)
                 size      = ld.get("size", 100)
                 spread    = ld.get("spread", 0)
@@ -17822,6 +17854,11 @@ class MainWindow(QMainWindow):
 
             _offset = _lyre_idx * (_math.pi * 0.6)   # déphasage entre lyres
             _lyre_idx += 1
+            if getattr(self.seq.live_panel, 'movement_sync', False):
+                _offset = 0.0
+            if getattr(self.seq.live_panel, 'movement_fixed', False):
+                self._live_set_pantilt(p, 0.0, 0.0, 0, 0)
+                continue
 
             if _mov == 'huit':
                 _pan_n  = _math.sin(_ph + _offset)
@@ -19019,18 +19056,27 @@ class MainWindow(QMainWindow):
             _amp_pan  = int(2000 + _msz * 22000)   # 2000 → 24000 (3% → 37% du range)
             _amp_tilt = int(1500 + _msz * 14000)   # 1500 → 15500
 
+            # SYNCHRO : toutes les lyres sur la même phase (et la même graine
+            # pour les motifs aléatoires). FIXE : amplitude nulle, la lyre reste
+            # sur son ancrage (position laissée, pad POS compris).
+            _mv_sync  = bool(getattr(self._fx_src, 'movement_sync', False))
+            _mv_fixed = bool(getattr(self._fx_src, 'movement_fixed', False))
             for i, p in enumerate(moving_heads):
-                offset = i * (2.0 * _math.pi / max(n_lyres, 1))
+                _li    = 0 if _mv_sync else i
+                offset = _li * (2.0 * _math.pi / max(n_lyres, 1))
                 ph_i   = ph + offset
-                pan_v, tilt_v = _lm.motif_xy(_mov, ph_i, _lyr_temps, _lyr_frac, i)
+                pan_v, tilt_v = _lm.motif_xy(_mov, ph_i, _lyr_temps, _lyr_frac, _li)
                 if _sw['from']:
-                    _p0, _t0 = _lm.motif_xy(_sw['from'], ph_i, _lyr_temps, _lyr_frac, i)
+                    _p0, _t0 = _lm.motif_xy(_sw['from'], ph_i, _lyr_temps, _lyr_frac, _li)
                     pan_v  = _p0 + (pan_v  - _p0) * _xk
                     tilt_v = _t0 + (tilt_v - _t0) * _xk
 
                 # Motif recentré/borné sur la zone du profil de la lyre (voir
                 # `_pantilt_in_limits`) au lieu du milieu de course.
-                self._live_set_pantilt(p, pan_v, tilt_v, _amp_pan, _amp_tilt)
+                if _mv_fixed:
+                    self._live_set_pantilt(p, 0.0, 0.0, 0, 0)
+                else:
+                    self._live_set_pantilt(p, pan_v, tilt_v, _amp_pan, _amp_tilt)
                 if fixture_motor_only(p):
                     continue    # barre à Tilt : mouvement seul, couleur du wash
                 if p.group not in self._IA_BASE_COLOR_GROUPS:

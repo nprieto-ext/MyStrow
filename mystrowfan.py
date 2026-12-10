@@ -39,10 +39,11 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 
 import boitier_init as bi
 
-VERSION = "1.1.6"
+VERSION = "1.2.0"
 PROJECT_ID = "mystrow-907be"
 API_URL = f"https://us-central1-{PROJECT_ID}.cloudfunctions.net/boitier_enregistrer"
 EXPE_URL = f"https://us-central1-{PROJECT_ID}.cloudfunctions.net/boitier_expeditions"
+RETOUR_URL = f"https://us-central1-{PROJECT_ID}.cloudfunctions.net/boitier_retour"
 
 # --------------------------------------------------------------- chemins
 if getattr(sys, "frozen", False):
@@ -414,6 +415,7 @@ class Pont(QObject):
     fini = Signal(str)
     expe = Signal(str, dict)          # (action, réponse du serveur)
     maj = Signal(str)                 # progression / fin de la mise à jour
+    retour = Signal(str, dict)        # (action, réponse du serveur) onglet Retours
 
 
 # --------------------------------------------------------------- interface
@@ -607,10 +609,12 @@ class Fenetre(QMainWindow):
 
         self.tabs.addTab(page_prep, "Préparation")
         self.tabs.addTab(self._page_expeditions(), "Expéditions")
-        self.tabs.currentChanged.connect(
-            lambda i: self._expe_charger() if i == 1 else None)
+        self.tabs.addTab(self._page_retours(), "Retours")
+        self._onglet = 0
+        self.tabs.currentChanged.connect(self._sur_onglet)
         entete.addWidget(self.tabs, 1)
         self.pont.expe.connect(self._expe_reponse)
+        self.pont.retour.connect(self._ret_reponse)
         self.pont.maj.connect(self._maj_etape)
         self._expe_timer = QTimer(self)
         self._expe_timer.timeout.connect(self._expe_charger)
@@ -703,15 +707,19 @@ class Fenetre(QMainWindow):
             self._demander_cle()
             if not self.cfg.get("cle"):
                 return
-        self.moteur = Moteur(Api(self.cfg["cle"]), self.pont, months,
-                             self.cb_flash.isChecked())
+        m = self.moteur = Moteur(Api(self.cfg["cle"]), self.pont, months,
+                                 self.cb_flash.isChecked())
 
         def _run():
             try:
-                self.moteur.run()
-                self.pont.fini.emit("")
+                m.run()
+                err = ""
             except Exception as e:
-                self.pont.fini.emit(str(e))
+                err = str(e)
+            # Moteur arrêté exprès (onglet Retours) : un autre a peut-être déjà
+            # pris sa place, on ne l'efface pas.
+            if err or not m._stop.is_set():
+                self.pont.fini.emit(err)
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -814,6 +822,246 @@ class Fenetre(QMainWindow):
                 for b in self.findChildren(QPushButton, "envoyer"):
                     b.setEnabled(True)
                     b.setText("✔  Expédié → envoyer le suivi")
+
+    # ---------------------------------------------------------------- onglets
+    def _sur_onglet(self, i):
+        avant, self._onglet = self._onglet, i
+        if i == 1:
+            self._expe_charger()
+        if i == 2:
+            # La préparation surveille aussi l'USB : elle flasherait et
+            # testerait le boîtier retourné. On l'arrête le temps des retours.
+            if self.moteur:
+                if bi.ports_mystrow() or bootloader_present():
+                    QMessageBox.information(
+                        self, "Retours",
+                        "Un boîtier est en cours de préparation.\n"
+                        "Débranche-le d'abord, puis reviens sur « Retours ».")
+                    self.tabs.blockSignals(True)
+                    self.tabs.setCurrentIndex(avant)
+                    self.tabs.blockSignals(False)
+                    self._onglet = avant
+                    return
+                self.moteur.arreter()
+                self.moteur = None
+            self._ret_usb = None
+            self._ret_afficher_attente()
+            self._ret_timer.start(800)
+        elif avant == 2:
+            self._ret_timer.stop()
+            if i == 0 and "offre" in self.cfg and not self.moteur:
+                self._sur_offre(int(self.cfg["offre"]))   # la préparation reprend
+
+    # ---------------------------------------------------------------- retours
+    def _page_retours(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 14, 0, 0)
+        lay.setSpacing(14)
+        lay.addWidget(self._titre("BOÎTIER RENVOYÉ PAR UN CLIENT (AMAZON, RÉTRACTATION…)"))
+
+        self.ret_carte = QFrame()
+        self.ret_carte.setStyleSheet(f"QFrame {{ background:{CARTE}; border-radius:16px; }}")
+        cl = QVBoxLayout(self.ret_carte)
+        cl.setContentsMargins(24, 26, 24, 26)
+        cl.setSpacing(10)
+        self.ret_icone = QLabel("🔌")
+        self.ret_icone.setAlignment(Qt.AlignCenter)
+        self.ret_icone.setStyleSheet("font-size:54px;")
+        self.ret_etat = QLabel("")
+        self.ret_etat.setFont(QFont("Segoe UI", 19, QFont.Bold))
+        self.ret_etat.setWordWrap(True)
+        self.ret_etat.setAlignment(Qt.AlignCenter)
+        self.ret_numero = QLabel("")
+        self.ret_numero.setAlignment(Qt.AlignCenter)
+        self.ret_numero.setStyleSheet(f"color:{JAUNE}; font-size:26px; font-weight:800;"
+                                      " font-family:Consolas;")
+        self.ret_detail = QLabel("")
+        self.ret_detail.setAlignment(Qt.AlignCenter)
+        self.ret_detail.setWordWrap(True)
+        self.ret_detail.setStyleSheet(f"color:{GRIS}; font-size:15px;")
+        for w in (self.ret_icone, self.ret_etat, self.ret_numero, self.ret_detail):
+            cl.addWidget(w)
+        self.b_ret = QPushButton("")
+        self.b_ret.setObjectName("jaune")
+        self.b_ret.setMinimumHeight(56)
+        self.b_ret.setCursor(Qt.PointingHandCursor)
+        self.b_ret.clicked.connect(self._ret_confirmer)
+        cl.addWidget(self.b_ret)
+        lay.addWidget(self.ret_carte, 1)
+
+        lay.addWidget(self._titre("ANCIEN BOÎTIER À CARTE (MS-DMX) : TAPE LE NUMÉRO DE "
+                                  "L'AUTOCOLLANT SOUS LE BOÎTIER"))
+        ml = QHBoxLayout()
+        self.ret_saisie = QLineEdit()
+        self.ret_saisie.setPlaceholderText("MS-DMX-0001-B9ER")
+        self.ret_saisie.returnPressed.connect(self._ret_verifier_saisie)
+        b_v = QPushButton("Vérifier")
+        b_v.setCursor(Qt.PointingHandCursor)
+        b_v.clicked.connect(self._ret_verifier_saisie)
+        ml.addWidget(self.ret_saisie, 1)
+        ml.addWidget(b_v)
+        lay.addLayout(ml)
+
+        lay.addWidget(self._titre("RETOURS DE LA SESSION"))
+        self.ret_table = QTableWidget(0, 3)
+        self.ret_table.setHorizontalHeaderLabels(["Heure", "Numéro", "Résultat"])
+        self.ret_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.ret_table.verticalHeader().setVisible(False)
+        self.ret_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ret_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.ret_table.setFixedHeight(150)
+        lay.addWidget(self.ret_table)
+
+        self._ret_usb = None          # identifiant USB du boîtier branché, déjà interrogé
+        self._ret_cible = None        # {"usb_id"} ou {"serial"} du boîtier affiché
+        self._ret_info = None         # dernière réponse « info »
+        self._ret_occupe = False
+        self._ret_timer = QTimer(self)
+        self._ret_timer.timeout.connect(self._ret_scruter)
+        self._ret_afficher_attente()
+        return page
+
+    def _ret_afficher(self, icone, etat, numero="", detail="", coul="white", bouton=""):
+        self.ret_icone.setText(icone)
+        self.ret_etat.setText(etat)
+        self.ret_etat.setStyleSheet(f"color:{coul};")
+        self.ret_numero.setText(numero)
+        self.ret_detail.setText(detail)
+        self.b_ret.setText(bouton)
+        self.b_ret.setVisible(bool(bouton))
+        self.b_ret.setEnabled(True)
+
+    def _ret_afficher_attente(self):
+        self._ret_cible = self._ret_info = None
+        self._ret_afficher("🔌", "Branche le boîtier retourné",
+                           detail="MyStrowFan regarde tout seul si un client l'a activé.")
+
+    def _ret_scruter(self):
+        """Toutes les 0,8 s : un boîtier MS-DMY vient-il d'être branché ?"""
+        if self._ret_occupe:
+            return
+        ports = bi.ports_mystrow()
+        usb = (ports[0].serial_number or "").upper() if len(ports) == 1 else None
+        if usb == self._ret_usb:
+            return
+        self._ret_usb = usb
+        if usb is None:
+            if self._ret_cible and "usb_id" in self._ret_cible:
+                self._ret_afficher_attente()       # débranché : écran d'accueil
+            if len(ports) > 1:
+                self._ret_afficher("⚠", "Un seul boîtier à la fois", coul=ROUGE)
+            return
+        self._ret_cible = {"usb_id": usb}
+        self._ret_afficher("⏳", "Boîtier branché…", detail="Je demande au serveur.")
+        self._ret_appel("info", **self._ret_cible)
+
+    def _ret_verifier_saisie(self):
+        txt = self.ret_saisie.text().strip()
+        if not txt:
+            return
+        self._ret_cible = {"serial": txt}
+        self._ret_afficher("⏳", "Vérification…")
+        self._ret_appel("info", **self._ret_cible)
+
+    def _ret_appel(self, action, **champs):
+        if not self.cfg.get("cle"):
+            self._ret_afficher("✖", "Il manque la clé du poste", coul=ROUGE)
+            return
+        self._ret_occupe = True
+        cle = self.cfg["cle"]
+
+        def _run():
+            try:
+                rep = Api(cle).appel(action, url=RETOUR_URL, **champs)
+            except Exception as e:
+                rep = {"ok": False, "error": "reseau", "detail": str(e)}
+            self.pont.retour.emit(action, rep)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _ret_erreur(self, rep) -> str:
+        return {"bad_key": "Clé du poste refusée : demande une nouvelle clé à Nicolas.",
+                "unknown": "Ce boîtier n'est pas dans la base. Mets-le de côté et "
+                           "préviens Nicolas.",
+                "bad_serial": "Numéro mal tapé. Il ressemble à MS-DMX-0001-B9ER.",
+                "bad_usb_id": "Le boîtier ne se présente pas correctement.",
+                "busy": "Un client est en train de l'activer à l'instant. "
+                        "Réessaie dans une minute.",
+                "deja_retourne": "Ce retour vient déjà d'être enregistré.",
+                "reseau": "Pas de connexion au serveur. Vérifie Internet.",
+                }.get(rep.get("error"), f"Erreur du serveur ({rep.get('error')}).")
+
+    def _ret_reponse(self, action, rep):
+        self._ret_occupe = False
+        numero = rep.get("serial", "")
+        if not rep.get("ok"):
+            if rep.get("error") == "reseau" and "usb_id" in (self._ret_cible or {}):
+                self._ret_usb = None               # on retentera au prochain tour
+            self._ret_afficher("✖", "Impossible", numero, self._ret_erreur(rep), ROUGE)
+            return
+        offre = bi.libelle_offre(rep["months"]) if rep.get("dmy") else "boîtier à carte"
+        if action == "info":
+            self._ret_info = rep
+            if rep.get("activated"):
+                quand = bi.heure(rep["activated_utc"]) if rep.get("activated_utc") else "?"
+                self._ret_afficher(
+                    "🔑", "Activé par un client", numero,
+                    f"{offre} · activé le {quand}.\nLe client a été remboursé : "
+                    "il faut lui retirer la licence.",
+                    JAUNE, "↩  Désactiver la licence et remettre en stock")
+            else:
+                deja = (f"\nDéjà rentré en stock le {bi.heure(rep['returned_utc'])}."
+                        if rep.get("returned_utc") else "")
+                self._ret_afficher(
+                    "✔", "Jamais activé", numero,
+                    f"{offre} · aucune licence à retirer." + deja
+                    + ("" if rep.get("dmy") else
+                       "\nVérifie que la carte d'activation est dans la boîte."),
+                    VERT, "📦  Remettre en stock")
+            return
+        # action == "retour"
+        etait_active = bool((self._ret_info or {}).get("activated"))
+        if rep.get("dmy"):
+            fin = "Il s'activera tout seul chez le prochain client."
+        elif etait_active:
+            fin = "Mets une CARTE NEUVE dans la boîte : l'ancienne ne marche plus."
+        else:
+            fin = "Laisse sa carte d'activation dans la boîte."
+        quoi = ("licence retirée au client, boîtier remis en stock" if etait_active
+                else "boîtier remis en stock")
+        self._ret_afficher("✔", "Retour enregistré !", numero, f"{offre} · {quoi}.\n{fin}",
+                           VERT)
+        self._ret_info = None                      # plus de bouton : c'est fait
+        self._ret_ligne(numero, "licence retirée" if etait_active else "remis en stock")
+        self._expe_charger()                       # le stock affiché bouge
+
+    def _ret_confirmer(self):
+        info = self._ret_info or {}
+        if not self._ret_cible or not info:
+            return
+        if info.get("activated"):
+            q = (f"Retirer la licence au client qui a renvoyé le boîtier\n"
+                 f"{info.get('serial')} ?\n\n"
+                 "Il n'y a pas de retour en arrière : fais-le seulement si le\n"
+                 "boîtier est bien revenu chez toi.")
+        else:
+            q = f"Remettre le boîtier {info.get('serial')} en stock ?"
+        if QMessageBox.question(self, "Retour", q,
+                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.b_ret.setEnabled(False)
+        self.b_ret.setText("Enregistrement…")
+        self._ret_appel("retour", **self._ret_cible)
+
+    def _ret_ligne(self, numero, resultat):
+        t = self.ret_table
+        t.insertRow(0)
+        for c, v in enumerate([time.strftime("%H:%M"), numero, resultat]):
+            it = QTableWidgetItem(v)
+            if c == 2:
+                it.setForeground(QColor(VERT))
+            t.setItem(0, c, it)
 
     # ---------------------------------------------------------------- cartes
     _STYLE_STOCK = {  # clé → (icône, couleur d'accent)

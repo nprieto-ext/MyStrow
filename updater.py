@@ -1410,7 +1410,7 @@ _GEAR = [
         "url": "https://amzn.to/3PhCmBO",
         "couleur": "#E2CE16", "fond": "#141100",
         "img_url": _GEAR_SHOP + "AKAIAPCMINI.png",
-        "bandeau": "gear_b_principal", "prix": "~89 €",
+        "bandeau": "gear_b_principal", "prix": "~79 €",
     },
     {
         "emoji": "🔌", "nom": "Node ArtNet / DMX",

@@ -397,6 +397,27 @@ class IASettingsDialog(QDialog):
         boite.addSpacing(10)
         self._curseur(boite, tr("iad_speed"), '_movement_speed', tr("iad_slow"), tr("iad_fast"))
         self._curseur(boite, tr("iad_amplitude"), '_movement_size', tr("iad_tight"), tr("iad_wide"))
+        ligne = QHBoxLayout(); ligne.setSpacing(6)
+        self._btn_mov_opts = {}
+        for attr, cle in (('_movement_fixed', 'lv_mov_fixed'),
+                          ('_movement_sync', 'lv_mov_sync')):
+            b = QPushButton(tr(cle))
+            b.setToolTip(tr(cle + "_tip"))
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, a=attr: self._basculer_mov_opt(a))
+            self._btn_mov_opts[attr] = b
+            ligne.addWidget(b)
+        ligne.addStretch(1)
+        boite.addLayout(ligne)
+        self._maj_mov_opts()
+
+    def _basculer_mov_opt(self, attr):
+        setattr(self._s, attr, not getattr(self._s, attr, False))
+        self._maj_mov_opts()
+
+    def _maj_mov_opts(self):
+        for attr, b in self._btn_mov_opts.items():
+            b.setStyleSheet(_BTN_ON if getattr(self._s, attr, False) else _BTN_OFF)
 
     def _clic_figure(self, cle):
         pool = self._s._movement_patterns

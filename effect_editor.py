@@ -23,6 +23,7 @@ from core import (fixture_is_fx_machine, effect_cycle_seconds,
                   channel_layer_outputs, channel_layer_key, patch_channel_choices,
                   projector_selection_keys, layer_selection_ranks,
                   block_index, chase_slot, layer_frequency, random_wave,
+                  layer_time, layer_follows_master, FREE_CLOCK_MULT,
                   effect_dim_base_color, position_preset_values,
                   find_position_preset, ComboSansMolette,
                   pan_angular_ratio, pt_shape_pan_ratio)
@@ -621,6 +622,10 @@ class EffectLayer:
         # target_preset == "Selection". Prime sur le groupe d'un clip en REC.
         self.target_selection = []
         self.speed     = 50    # vitesse du cycle 0-100
+        # Case GÉN : la couche suit la vitesse générale (fader FX, BPM, tap
+        # tempo). Décochée, elle « vit sa vie » à sa seule VIT - cf.
+        # core.layer_time. Vrai par défaut : rien ne change pour l'existant.
+        self.follow_master = True
         self.size      = 100   # amplitude 0-100 (0-400 sur Pan/Tilt : cf.
                                # LayerRow._AMP_MAX_PT - là, AMP est une largeur
                                # de mouvement et 100 ne vaut que 12,5 % de course)
@@ -709,6 +714,10 @@ class EffectLayer:
             "channel_sig":   self.channel_sig,
             "channel_label": self.channel_label,
         }
+        # Écrite seulement quand décochée : les effets ordinaires gardent un
+        # JSON identique (et la tablette, qui ne lit pas la clé, reste juste).
+        if not self.follow_master:
+            d["follow_master"] = False
         if self.amp_x4:
             d["amp_x4"] = True
         if self.grad:
@@ -754,6 +763,7 @@ class EffectLayer:
         layer.channel_sig   = d.get("channel_sig", "") or ""
         layer.channel_label = d.get("channel_label", "") or ""
         layer.amp_x4 = bool(d.get("amp_x4", False))
+        layer.follow_master = d.get("follow_master", True) is not False
         layer.grad = dict(d["grad"]) if isinstance(d.get("grad"), dict) else None
         return layer
 
@@ -788,6 +798,7 @@ class EffectLayer:
             layer.pos_preset_idx  = _norm_pos_idx(ld.get("pos_preset_idx"))
             layer.pos_preset_name = ld.get("pos_preset_name", "") or ""
             layer.centers = dict(ld.get("centers") or {})
+            layer.follow_master = ld.get("follow_master", True) is not False
             result.append(layer)
         return result
 
@@ -1500,6 +1511,9 @@ class _NumCell(QWidget):
         # montré (et celui qu'on tape) est divisé. Sert à l'AMP des lyres :
         # stockée 0-400, affichée en % de la course max (400 → 100).
         self._disp   = 1.0
+        # Cadenas rouge dans le coin (VIT bloquée : la couche ignore la vitesse
+        # générale). Purement visuel, la cellule reste réglable.
+        self._locked = False
         # `height` : le tableau du plan 3D veut des lignes plus compactes que
         # l'éditeur d'effets, où la cellule voisine des aperçus de courbe.
         self.setFixedSize(width, LAYER_CELL_H if height is None else int(height))
@@ -1583,6 +1597,11 @@ class _NumCell(QWidget):
 
     def is_mixed(self):
         return self._mixed
+
+    def set_locked(self, locked: bool):
+        if bool(locked) != self._locked:
+            self._locked = bool(locked)
+            self.update()
 
     def set_mixed(self, mixed: bool):
         if bool(mixed) != self._mixed:
@@ -1741,7 +1760,22 @@ class _NumCell(QWidget):
         p.setFont(QFont("Segoe UI",
                         10 if (self._dec and len(txt) > 3) else 12, QFont.Bold))
         p.drawText(QRect(0, 0, w, h), Qt.AlignCenter, txt)
+        if self._locked:
+            self._paint_lock(p, w)
         p.end()
+
+    @staticmethod
+    def _paint_lock(p, w):
+        """Petit cadenas rouge en haut à droite de la cellule."""
+        red = QColor("#ff3b3b")
+        bw, bh = 8.0, 6.0                  # corps
+        x0, y0 = w - bw - 3.0, 9.0
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(red, 1.4))
+        p.drawArc(QRectF(x0 + 1.5, y0 - 5.0, bw - 3.0, 9.0), 0, 180 * 16)   # anse
+        p.setPen(Qt.NoPen)
+        p.setBrush(red)
+        p.drawRoundedRect(QRectF(x0, y0, bw, bh), 1.2, 1.2)
 
 
 class _CiblePopup(QFrame):
@@ -2160,8 +2194,19 @@ class LayerRow(QFrame):
         """
         menu = QMenu(self)
         menu.setStyleSheet(_MENU_STYLE)
+        # Clic droit SUR la case VIT : bloquer / débloquer la vitesse.
+        act_lock = None
+        vit = self._cells.get("vit")
+        if vit is not None and vit.geometry().contains(e.pos()):
+            locked = not bool(getattr(self.layer, 'follow_master', True))
+            act_lock = menu.addAction(tr("ee3_vit_unlock") if locked
+                                      else tr("ee3_vit_lock"))
+            menu.addSeparator()
         act = menu.addAction(tr("fx_del_layer"))
-        if menu.exec(e.globalPos()) is act:
+        choix = menu.exec(e.globalPos())
+        if act_lock is not None and choix is act_lock:
+            self._set_speed_locked(bool(getattr(self.layer, 'follow_master', True)))
+        elif choix is act:
             self.deleted.emit(self)
 
     # ── Cellules ──────────────────────────────────────────────────────────────
@@ -2412,6 +2457,7 @@ class LayerRow(QFrame):
             tr("ee3_tip_group_nodec") if _sans_dec else self._tip["group"])
         self._cells["min"].setToolTip(tip if dead_level == "min" else self._tip["min"])
         self._cells["max"].setToolTip(tip if dead_level == "max" else self._tip["max"])
+        self._refresh_gen()   # cadenas + infobulle « vitesse bloquée »
 
     def _sync_amp_ceiling(self):
         """Accorde le plafond de la colonne AMP sur le canal de la couche.
@@ -2535,6 +2581,7 @@ class LayerRow(QFrame):
         self._refresh_sym()
         self._sync_forme_mode()
         self._sync_enabled_state()
+        self._refresh_gen()
 
     def _mk_coul(self):
         box = QWidget()
@@ -2657,6 +2704,25 @@ class LayerRow(QFrame):
         b.setSizePolicy(_sp)
         self._pos_btn = b
         return b
+
+    # ── Vitesse bloquée (clic droit sur VIT) ──────────────────────────────────
+    # Bloquée = la couche ignore la vitesse générale (fader FX, BPM, tap tempo)
+    # et tourne à sa seule VIT - cf. core.layer_time. Un cadenas rouge le
+    # signale dans la case. Usage : accélérer un mouvement sans toucher à la
+    # cadence du changement de gobo.
+    def _set_speed_locked(self, locked):
+        self.layer.follow_master = not locked
+        self._sync_enabled_state()   # remet l'infobulle VIT, puis le cadenas
+        self._emit("vitlock")   # clé hors LAYER_COL_ATTRS : jamais recopiée
+
+    def _refresh_gen(self):
+        cell = self._cells.get("vit")
+        if cell is None:
+            return
+        locked = not bool(getattr(self.layer, 'follow_master', True))
+        cell.set_locked(locked)
+        if locked and cell.isEnabled():
+            cell.setToolTip(tr("ee3_vit_locked_tip") + "\n\n" + self._tip["vit"])
 
     # ── Symétrie Pan / Tilt (canaux Pan, Tilt et Pan/Tilt) ────────────────────
     # sym_pan inverse le Pan, sym_tilt le Tilt. Sur une couche Pan ou Tilt seule
@@ -2900,6 +2966,14 @@ class SimpleEffectPanel(QWidget):
 
     changed          = Signal()
     rename_requested = Signal(object)  # émet l'effet courant (dict)
+    category_requested = Signal(object)  # clic sur la catégorie d'un effet perso
+
+    _CAT_SS_OFF = ("QPushButton{color:#3a3a3a;font-size:8px;letter-spacing:2px;"
+                   "background:transparent;border:none;padding:0;text-align:left;}")
+    _CAT_SS_ON  = ("QPushButton{color:#c8a020;font-size:8px;letter-spacing:2px;"
+                   "background:transparent;border:1px solid transparent;"
+                   "border-radius:3px;padding:0 3px;text-align:left;}"
+                   "QPushButton:hover{border-color:#554400;background:#1a1400;}")
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -2935,12 +3009,17 @@ class SimpleEffectPanel(QWidget):
         self._eff_title.setStyleSheet(
             "color: #1e1e1e; font-size: 13px; font-weight: bold; background: transparent;"
         )
-        self._eff_cat = QLabel("")
-        self._eff_cat.setStyleSheet(
-            "color: #1a1a1a; font-size: 8px; letter-spacing: 2px; background: transparent;"
-        )
+        # Catégorie : un bouton plat. Cliquable sur un effet PERSO, pour le
+        # ranger dans une autre catégorie ou en créer une ; simple étiquette
+        # sur un effet d'usine.
+        self._eff_cat = QPushButton("")
+        self._eff_cat.setFlat(True)
+        self._eff_cat.setEnabled(False)
+        self._eff_cat.setCursor(Qt.PointingHandCursor)
+        self._eff_cat.clicked.connect(lambda: self.category_requested.emit(self._effect))
+        self._eff_cat.setStyleSheet(self._CAT_SS_OFF)
         tc.addWidget(self._eff_title)
-        tc.addWidget(self._eff_cat)
+        tc.addWidget(self._eff_cat, 0, Qt.AlignLeft)
 
         self._rename_btn = QPushButton("✏")
         self._rename_btn.setFixedSize(28, 28)
@@ -3179,6 +3258,10 @@ class SimpleEffectPanel(QWidget):
 
     # ── Interface publique ────────────────────────────────────────────────────
 
+    # Remplacé par la fenêtre de l'éditeur (elle connaît la liste des effets
+    # perso). Repli : l'ancienne règle, catégorie « Mes Effets ».
+    _is_custom = staticmethod(lambda eff: eff.get("category") == MY_EFFECTS_CAT)
+
     def set_effect(self, eff: dict, layers: list):
         self._effect    = eff
         self._layers    = layers
@@ -3193,11 +3276,14 @@ class SimpleEffectPanel(QWidget):
         self._eff_title.setStyleSheet(
             "color: #eee; font-size: 13px; font-weight: bold; background: transparent;"
         )
-        self._eff_cat.setText(cat.upper())
-        self._eff_cat.setStyleSheet(
-            "color: #3a3a3a; font-size: 8px; letter-spacing: 2px; background: transparent;"
-        )
-        self._rename_btn.setVisible(cat == "Mes Effets")
+        perso = bool(eff) and self._is_custom(eff)
+        if perso and not cat:
+            cat = MY_EFFECTS_CAT
+        self._eff_cat.setText(tr_name(cat).upper() + (" ▾" if perso else ""))
+        self._eff_cat.setEnabled(perso)
+        self._eff_cat.setStyleSheet(self._CAT_SS_ON if perso else self._CAT_SS_OFF)
+        self._eff_cat.setToolTip(tr("ee2_category_tip") if perso else "")
+        self._rename_btn.setVisible(perso)
 
         self._set_enabled(bool(layers))
         self._refresh()
@@ -3342,6 +3428,37 @@ class SimpleEffectPanel(QWidget):
 # ─── Dialog principal ──────────────────────────────────────────────────────────
 
 _EFFECT_CATEGORIES = ["Strobe / Flash", "Mouvement", "Ambiance", "Couleur", "Spécial", "Permut", "Lyre"]
+
+# Catégorie par défaut des effets créés par l'utilisateur. Il peut en choisir
+# une autre (ou en créer une) depuis l'en-tête de l'effet : « Cercles »,
+# « Mes strobes »… Ce n'est qu'un RANGEMENT : la catégorie ne change rien au
+# fonctionnement de l'effet (superposition, pads, etc.).
+MY_EFFECTS_CAT = "Mes Effets"
+
+
+def custom_categories(custom_effects) -> list:
+    """Catégories des effets perso, « Mes Effets » d'abord, puis les autres
+    dans l'ordre où elles apparaissent."""
+    out = [MY_EFFECTS_CAT]
+    for e in custom_effects or []:
+        c = (e.get("category") or "").strip() or MY_EFFECTS_CAT
+        # Rangé dans une catégorie d'usine (« Permut »…) : il s'affiche dans
+        # la section d'usine, pas dans une section perso du même nom.
+        if c not in out and c not in _EFFECT_CATEGORIES:
+            out.append(c)
+    return out
+
+
+def effect_menu_categories(base_keys, all_effects) -> list:
+    """Liste de catégories d'un menu d'effets : celles prévues par l'appelant,
+    puis les catégories créées par l'utilisateur. Sans ça, un effet rangé dans
+    « Cercles » disparaissait des menus qui ne parcourent qu'une liste figée."""
+    out = list(base_keys)
+    for e in all_effects or []:
+        c = e.get("category") or ""
+        if c and c not in out:
+            out.append(c)
+    return out
 
 import json as _json
 import pathlib as _pathlib
@@ -3541,6 +3658,7 @@ class EffectEditorDialog(QDialog):
         # faire sauter la position dans le cycle. Miroir de
         # `MainWindow._effect_clock` - parité aperçu/show.
         self._preview_clock    = 0.0
+        self._preview_clock_free = 0.0   # couches GÉN décochées
         self._preview_clock_ts = None
         # Pré-sélectionner : 1) initial_effect passé en param, 2) effet du clip, 3) premier builtin
         saved_name = getattr(self._clips[0], 'effect_name', '') if self._clips else ''
@@ -3810,7 +3928,11 @@ class EffectEditorDialog(QDialog):
                 row_h.setContentsMargins(0, 0, 0, 0)
                 row_h.setSpacing(6)
                 for eff in pair:
-                    row_h.addWidget(self._mk_card(eff, card_w, deletable=deletable))
+                    # Section d'usine qui contient aussi des effets perso : ceux-ci
+                    # restent supprimables.
+                    row_h.addWidget(self._mk_card(
+                        eff, card_w,
+                        deletable=deletable or (eff in self._custom_effects)))
                 if len(pair) == 1:
                     row_h.addStretch()
                 row_w.setFixedHeight(58)
@@ -3822,7 +3944,8 @@ class EffectEditorDialog(QDialog):
 
         # Effets intégrés
         for cat in _EFFECT_CATEGORIES:
-            _insert_category(cat, [e for e in BUILTIN_EFFECTS if e.get("category") == cat])
+            _insert_category(cat, [e for e in BUILTIN_EFFECTS if e.get("category") == cat]
+                                  + [e for e in self._custom_effects if e.get("category") == cat])
 
         # Effets custom - header toujours visible avec bouton import
         mes_hdr_w = QWidget()
@@ -3853,9 +3976,11 @@ class EffectEditorDialog(QDialog):
         mes_hdr_h.addWidget(imp_btn)
         self._list_vl.insertWidget(self._list_vl.count() - 1, mes_hdr_w)
 
+        _mes = [e for e in self._custom_effects
+                if (e.get("category") or MY_EFFECTS_CAT) == MY_EFFECTS_CAT]
         if self._custom_effects:
-            for idx in range(0, len(self._custom_effects), 2):
-                pair = self._custom_effects[idx:idx + 2]
+            for idx in range(0, len(_mes), 2):
+                pair = _mes[idx:idx + 2]
                 row_w = QWidget()
                 row_w.setStyleSheet("background: transparent;")
                 row_h = QHBoxLayout(row_w)
@@ -3880,6 +4005,12 @@ class EffectEditorDialog(QDialog):
         spc_me.setFixedHeight(6)
         spc_me.setStyleSheet("background: transparent;")
         self._list_vl.insertWidget(self._list_vl.count() - 1, spc_me)
+
+        # Catégories créées par l'utilisateur, sous « Mes Effets ».
+        for cat in custom_categories(self._custom_effects)[1:]:
+            _insert_category(cat, [e for e in self._custom_effects
+                                   if (e.get("category") or MY_EFFECTS_CAT) == cat],
+                             deletable=True)
 
     def _mk_card(self, eff: dict, width: int = 116, deletable: bool = False) -> QWidget:
         name = eff.get("name", "")
@@ -4182,7 +4313,9 @@ class EffectEditorDialog(QDialog):
         copy_eff = {
             "name":     candidate,
             "emoji":    eff.get("emoji", "✨"),
-            "category": "Mes Effets",
+            "category": ((eff.get("category") or MY_EFFECTS_CAT)
+                         if any(e.get("name") == eff.get("name") for e in self._custom_effects)
+                         else MY_EFFECTS_CAT),
             "type":     eff.get("type", "Custom"),
             "layers":   src_layers,
         }
@@ -4226,7 +4359,7 @@ class EffectEditorDialog(QDialog):
         export_data = {
             "name":    eff.get("name", "Effet"),
             "emoji":   eff.get("emoji", "✨"),
-            "category": "Mes Effets",
+            "category": (eff.get("category") or MY_EFFECTS_CAT) if is_custom else MY_EFFECTS_CAT,
             "type":    eff.get("type", "Custom"),
             "layers":  layers,
         }
@@ -4273,7 +4406,7 @@ class EffectEditorDialog(QDialog):
         new_eff = {
             "name":     candidate,
             "emoji":    data.get("emoji", "✨"),
-            "category": "Mes Effets",
+            "category": data.get("category") or MY_EFFECTS_CAT,
             "type":     data.get("type", "Custom"),
             "layers":   data.get("layers", []),
         }
@@ -4283,6 +4416,48 @@ class EffectEditorDialog(QDialog):
         self._rebuild_library()
         self._apply_preset(new_eff)
         self._scroll_library_to_bottom()
+
+    def _choose_custom_category(self, eff: dict):
+        """Menu de rangement d'un effet perso : catégories existantes, ou une
+        nouvelle, tapée au clavier."""
+        if not eff:
+            return
+        cible = next((c for c in self._custom_effects
+                      if c.get("name") == eff.get("name")), None)
+        if cible is None:
+            return
+        actuelle = cible.get("category") or MY_EFFECTS_CAT
+        menu = QMenu(self)
+        menu.setStyleSheet(_MENU_STYLE)
+        choix = {}
+        # Catégories perso d'abord, puis celles d'usine (Permut, Mouvement…) :
+        # un effet perso peut aussi se ranger avec les effets d'usine.
+        for groupe in (custom_categories(self._custom_effects), _EFFECT_CATEGORIES):
+            for cat in groupe:
+                a = menu.addAction(("✓ " if cat == actuelle else "    ") + tr_name(cat))
+                choix[a] = cat
+            menu.addSeparator()
+        act_new = menu.addAction(tr("ee2_new_category"))
+        btn = self._simple_panel._eff_cat
+        res = menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 2)))
+        if res is None:
+            return
+        if res is act_new:
+            nom, ok = _ask_name(self, tr("ee2_new_category_title"),
+                                tr("ee2_category_name"), "")
+            if not ok or not nom.strip():
+                return
+            nouvelle = nom.strip()
+        else:
+            nouvelle = choix[res]
+        if nouvelle == actuelle:
+            return
+        cible["category"] = nouvelle
+        if eff is not cible:
+            eff["category"] = nouvelle
+        _save_custom_effects(self._custom_effects)
+        self._simple_panel.set_effect(cible, self._layers)
+        self._rebuild_library()
 
     def _rename_custom_effect(self, eff: dict):
         old_name = eff.get("name", "")
@@ -4322,6 +4497,9 @@ class EffectEditorDialog(QDialog):
         self._simple_panel.changed.connect(self._ensure_preview_running)
         self._simple_panel.changed.connect(self._push_layers_to_live)
         self._simple_panel.rename_requested.connect(self._rename_custom_effect)
+        self._simple_panel.category_requested.connect(self._choose_custom_category)
+        self._simple_panel._is_custom = lambda eff: any(
+            c.get("name") == eff.get("name") for c in self._custom_effects)
 
         # Aliases vers les widgets créés dans SimpleEffectPanel._build_assigner_section
         self._btn_loop    = self._simple_panel._btn_loop
@@ -4735,6 +4913,7 @@ class EffectEditorDialog(QDialog):
     def _start_preview(self):
         self._preview_t0 = _time.monotonic()
         self._preview_clock, self._preview_clock_ts = 0.0, None
+        self._preview_clock_free = 0.0
         self._preview_once_rest = None
         if not self._preview_timer.isActive():
             self._preview_timer.start(40)   # ~25 fps
@@ -4837,6 +5016,9 @@ class EffectEditorDialog(QDialog):
             t = getattr(mw, '_effect_clock', None)
             if t is None:
                 t = _time.monotonic() - getattr(mw, 'effect_t0', self._preview_t0)
+            t_free = getattr(mw, '_effect_clock_free', None)
+            if t_free is None:
+                t_free = t
         else:
             # Aperçu seul : même horloge déformée, entretenue ici. Bouger la
             # VITESSE ne doit pas faire sauter l'aperçu non plus.
@@ -4848,15 +5030,25 @@ class EffectEditorDialog(QDialog):
             self._preview_clock_ts = _now
             self._preview_clock   += _dt * _mult
             t = self._preview_clock
+            # Horloge libre (case GÉN décochée) : sans le fader FX.
+            self._preview_clock_free = (getattr(self, '_preview_clock_free', 0.0)
+                                        + _dt * FREE_CLOCK_MULT)
+            t_free = self._preview_clock_free
             # « Une fois » : un passage, un court temps de repos (l'état d'avant
             # l'effet, comme au show), puis on rejoue. Sans ça l'aperçu bouclait
             # et rien ne montrait où l'effet s'arrête.
             if self._play_mode == "once":
                 _projs = [p for p in getattr(mw, 'projectors', [])
                           if not fixture_is_fx_machine(p)]
-                _cycle = effect_cycle_seconds([l.to_dict() for l in self._layers],
+                # Chaque famille de couches sur SON horloge (case GÉN) - même
+                # règle que le moteur du show.
+                _lds   = [l.to_dict() for l in self._layers]
+                _c_m   = effect_cycle_seconds([d for d in _lds if layer_follows_master(d)],
                                               len(_projs))
-                if _cycle > 0 and t >= _cycle:
+                _c_f   = effect_cycle_seconds([d for d in _lds if not layer_follows_master(d)],
+                                              len(_projs))
+                _cycle = max(_c_m, _c_f)
+                if _cycle > 0 and (_c_m <= 0 or t >= _c_m) and (_c_f <= 0 or t_free >= _c_f):
                     if getattr(self, '_preview_once_rest', None) is None:
                         self._preview_once_rest = _now + self._ONCE_PREVIEW_REST
                     if _now < self._preview_once_rest:
@@ -4864,9 +5056,10 @@ class EffectEditorDialog(QDialog):
                     else:
                         self._preview_once_rest = None
                         self._preview_clock = t = 0.0
+                        self._preview_clock_free = t_free = 0.0
         try:
-            overrides = {} if resting else self._compute_preview(t)
-            chans     = {} if resting else self._compute_channel_preview(t)
+            overrides = {} if resting else self._compute_preview(t, t_free)
+            chans     = {} if resting else self._compute_channel_preview(t, t_free)
             if plan is not None:
                 plan.set_htp_overrides(overrides)
             # Sortie live : la boucle DMX les applique puis les restaure
@@ -4910,8 +5103,13 @@ class EffectEditorDialog(QDialog):
             return 0.0
         return 0.0  # Audio géré séparément
 
-    def _compute_preview(self, t: float) -> dict:
-        """Calcule {id(proj): (level, QColor)} depuis self._layers."""
+    def _compute_preview(self, t: float, t_free=None) -> dict:
+        """Calcule {id(proj): (level, QColor)} depuis self._layers.
+
+        `t_free` = horloge libre des couches dont la case GÉN est décochée
+        (cf. core.layer_time). Absente : toutes les couches sur `t`.
+        """
+        t_glob = t
         # Fix F : exclure la fumée (identique à l'exécution live)
         projectors = [p for p in getattr(self._main_window, 'projectors', [])
                       if not fixture_is_fx_machine(p)]
@@ -4985,7 +5183,8 @@ class EffectEditorDialog(QDialog):
         _grad_out = {}
         if any(getattr(_l, 'attribute', '') == "Dégradé" for _l in self._layers):
             from core import gradient_layer_outputs
-            _grad_out = gradient_layer_outputs(self._layers, projectors, _all_proj, t)
+            _grad_out = gradient_layer_outputs(self._layers, projectors, _all_proj, t,
+                                               t_free=t_free)
 
         for i, proj in enumerate(projectors):
             dim = 0.0; r = 0.0; g = 0.0; b = 0.0
@@ -5029,6 +5228,8 @@ class EffectEditorDialog(QDialog):
                 # même paquet partagent la phase, donc partent ensemble.
                 i_fx, n_fx = block_index(i_fx, n_fx, getattr(layer, 'block', 1))
 
+                # Case GÉN : horloge de la couche (parité moteur du show).
+                t = layer_time(layer, t_glob, t_free)
                 freq      = layer_frequency(layer.speed)
                 spread    = layer.spread / 100.0
                 # Mouvement (Pan/Tilt) : plafonner a 1.0 = etalement parfait, pas de
@@ -5207,12 +5408,13 @@ class EffectEditorDialog(QDialog):
 
     # ── Mode de lecture ───────────────────────────────────────────────────────
 
-    def _compute_channel_preview(self, t: float) -> dict:
+    def _compute_channel_preview(self, t: float, t_free=None) -> dict:
         """Couches « Canal » de l'aperçu - même calcul que le show."""
         if not any(l.attribute == "Canal" for l in self._layers):
             return {}
         return channel_layer_outputs(
-            self._layers, getattr(self._main_window, 'projectors', None) or [], t)
+            self._layers, getattr(self._main_window, 'projectors', None) or [], t,
+            t_free=t_free)
 
     def _set_play_mode(self, mode: str):
         self._play_mode = mode

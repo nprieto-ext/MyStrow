@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer, QRect
 from PySide6.QtGui import QFont, QColor, QPainter, QPen, QPixmap
 
-from artnet_dmx import TRANSPORT_ARTNET
+from artnet_dmx import TRANSPORT_ARTNET, TRANSPORT_ENTTEC_PRO
 from core import DMX_FRAME_MS, channel_label
 from i18n import tr
 from video_link import STYLE_DIALOGUE
@@ -404,6 +404,10 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 
     def _sortie_note(self, uni):
         """Ce que devient cet univers une fois sorti de MyStrow."""
+        if self._dmx.transport == TRANSPORT_ENTTEC_PRO and uni == 1:
+            # L'univers 2 part en label 101 : sortie 2 d'un boîtier 2 univers
+            # (MyStrow 2U, DMXking), ignoré par un boîtier à une sortie.
+            return tr("dmxmon_usb_port2")
         if self._dmx.transport != TRANSPORT_ARTNET:
             # Les boîtiers USB n'ont qu'une seule ligne DMX : seul l'univers 1
             # part réellement. Le dire évite de chercher pendant une heure

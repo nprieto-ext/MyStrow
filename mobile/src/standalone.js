@@ -318,12 +318,15 @@
   // Horloge de phase des effets, comme sur le PC : le temps avance au rythme
   // du fader VIT, sans saut quand on le bouge. Chaque effet lancé garde son
   // départ (t0) : en superposition, chacun repart de zéro à son lancement.
-  const clock = { t: 0, last: null };
+  // `tf` : horloge LIBRE (couches GÉN décochées), au multiplicateur fixe du
+  // fader par défaut (×0,8, core.FREE_CLOCK_MULT) : sans le fader VIT.
+  const clock = { t: 0, tf: 0, last: null };
   function tickClock() {
     const now = performance.now() / 1000;
     const dt = clock.last === null ? 0 : Math.min(0.25, Math.max(0, now - clock.last));
     clock.last = now;
     clock.t += dt * Engine.fxFaderMult(play.faders[SPEED]);   // cf. core.fx_fader_mult
+    clock.tf += dt * 0.8;                                     // cf. core.FREE_CLOCK_MULT
   }
 
   // TAILLE : agrandit les couches de mouvement (Pan, Tilt, Pan/Tilt) de
@@ -347,17 +350,17 @@
     return e.name;
   }
   // Effet porté par les mémoires : celui de la plus haute qui en porte un.
-  const memFxState = { key: null, t0: 0 };
+  const memFxState = { key: null, t0: 0, tf0: 0 };
   function memoryEffect(mems) {
     const top = mems.find((x) => x.mem.effect && (x.mem.effect.layers || []).length);
     const key = top ? memKey(top.row, top.m) : null;
-    if (key !== memFxState.key) { memFxState.key = key; memFxState.t0 = clock.t; }
-    return top ? { fx: top.mem.effect, t0: memFxState.t0, amp: 1 } : null;
+    if (key !== memFxState.key) { memFxState.key = key; memFxState.t0 = clock.t; memFxState.tf0 = clock.tf; }
+    return top ? { fx: top.mem.effect, t0: memFxState.t0, tf0: memFxState.tf0, amp: 1 } : null;
   }
-  let preview = null, previewT0 = 0;                // éditeur d'effets : effet en cours d'édition
+  let preview = null, previewT0 = 0, previewTf0 = 0;                // éditeur d'effets : effet en cours d'édition
   function runningEffects(mems) {
-    if (preview) return [{ fx: preview, t0: previewT0, amp: 1 }];
-    const stack = play.fxStack.map((e) => ({ fx: scaledEffect(getEffect(entryName(e))), t0: e.t0 || 0,
+    if (preview) return [{ fx: preview, t0: previewT0, tf0: previewTf0, amp: 1 }];
+    const stack = play.fxStack.map((e) => ({ fx: scaledEffect(getEffect(entryName(e))), t0: e.t0 || 0, tf0: e.tf0 || 0,
       amp: e.src === "pad" ? (play.fxAmp[e.f] ?? 100) / 100 : 1 })).filter((x) => x.fx);
     const mf = memoryEffect(mems);
     if (!play.superpose) return stack.length ? [stack[stack.length - 1]] : mf ? [mf] : [];
@@ -394,7 +397,8 @@
     const amp = running.length ? Math.max(...running.map((x) => x.amp)) : 0;
     if (running.length && amp > 0) {
       tickClock();
-      running.forEach((x) => Engine.effectFrame(x.fx, states, Math.max(0, clock.t - x.t0), Library.shapes));
+      running.forEach((x) => Engine.effectFrame(x.fx, states, Math.max(0, clock.t - x.t0), Library.shapes,
+                                                 Math.max(0, clock.tf - (x.tf0 || 0))));
       if (amp < 1) states.forEach((s) => { if (s.fx) s.fx = s.fx.map((v) => Math.trunc(v * amp)); });
     }
     applyQuick(states, effectiveQfx(mems));
@@ -644,7 +648,7 @@
       if (play.superpose) play.fxStack = play.fxStack.filter((e) => !sameEntry(e, entry));
       else play.fxStack = [];
     } else {
-      const e = { ...entry, t0: clock.t };
+      const e = { ...entry, t0: clock.t, tf0: clock.tf };
       play.fxStack = play.superpose ? [...play.fxStack, e] : [e];
     }
     fxChanged();
@@ -653,13 +657,14 @@
   function setEffect(name, row) {
     const fx = getEffect(name);
     if (!fx) play.fxStack = [];
-    else if (row !== undefined && row !== null && row >= 0 && play.buttons[row] === name) play.fxStack = [{ src: "btn", row, t0: clock.t }];
-    else play.fxStack = [{ src: "name", name, t0: clock.t }];
+    else if (row !== undefined && row !== null && row >= 0 && play.buttons[row] === name) play.fxStack = [{ src: "btn", row, t0: clock.t, tf0: clock.tf }];
+    else play.fxStack = [{ src: "name", name, t0: clock.t, tf0: clock.tf }];
     fxChanged();
   }
   function setPreview(fx) {
     preview = fx || null;
     previewT0 = clock.t;
+    previewTf0 = clock.tf;
     runTimer();
     refresh(true);
   }
@@ -812,7 +817,7 @@
     play.memRows = { ...(m.memRows || {}) };
     if (m.memLevels) play.memLevels = { ...m.memLevels };
     play.memTs = now;
-    if (m.v) play.fxStack = (m.fxStack || []).map((e) => ({ ...e, t0: clock.t }));
+    if (m.v) play.fxStack = (m.fxStack || []).map((e) => ({ ...e, t0: clock.t, tf0: clock.tf }));
     else setEffect(m.effect);
     pageMsgs();
     fxChanged();

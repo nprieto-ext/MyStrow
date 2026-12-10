@@ -341,6 +341,8 @@ class EffectButton(QPushButton):
             "Strobe / Flash", "Mouvement", "Ambiance", "Couleur",
             "Permut", "Lyre", "Spécial", "Personnalisés", "Mes Effets",
         ]
+        from effect_editor import effect_menu_categories
+        _CAT_KEYS = effect_menu_categories(_CAT_KEYS, all_effects)   # + catégories perso
         _CAT_LABELS = {
             "Strobe / Flash": tr("uic_cat_strobe_flash"),
             "Mouvement":      tr("uic_cat_mouvement"),

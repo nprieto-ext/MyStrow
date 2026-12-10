@@ -72,7 +72,7 @@ AV_EXTENSIONS_FILTER = _ext_filter(tr("core3_001"), AUDIO_EXTENSIONS, VIDEO_EXTE
 
 # === CONFIGURATION GLOBALE ===
 APP_NAME = "MyStrow"
-VERSION = "3.2.27"
+VERSION = "3.2.28"
 
 # Période du timer d'envoi DMX, en millisecondes (25 ms = 40 fps).
 # Constante partagée et non valeur recopiée : le timer était relancé à 40 ms
@@ -1047,6 +1047,41 @@ def quick_fx_fader_mult(value):
     return max(0.1, fx_fader_mult(value) / fx_fader_mult(FX_FADER_KNEE))
 
 
+def layer_follows_master(layer):
+    """La couche suit-elle la vitesse générale (fader FX, BPM, tap tempo) ?
+
+    Case « GÉN » de l'éditeur d'effets, cochée par défaut : tous les effets
+    enregistrés sans cette clé gardent exactement leur comportement.
+    Décochée, la couche « vit sa vie » : elle tourne à sa seule VIT, quelle que
+    soit la vitesse générale. Usage typique : accélérer un mouvement de lyres
+    au fader FX sans toucher à la cadence du changement de gobo.
+    """
+    if isinstance(layer, dict):
+        v = layer.get("follow_master", True)
+    else:
+        v = getattr(layer, "follow_master", True)
+    return v is None or bool(v)
+
+
+# Multiplicateur appliqué à l'horloge LIBRE (couches décochées) : celui du fader
+# FX à sa position par défaut. Une couche décochée tourne donc exactement comme
+# avant tant que personne ne touche au fader - décocher ne change rien à l'œil,
+# c'est seulement bouger la vitesse générale qui ne l'atteint plus.
+FREE_CLOCK_MULT = FX_FADER_KNEE / 100.0
+
+
+def layer_time(layer, t, t_free=None):
+    """Instant de PHASE à utiliser pour une couche.
+
+    `t` = horloge déformée par la vitesse générale, `t_free` = horloge libre
+    (temps réel × FREE_CLOCK_MULT). Sans `t_free` (appelant qui ne connaît pas
+    encore l'horloge libre), on retombe sur `t`.
+    """
+    if t_free is None or layer_follows_master(layer):
+        return t
+    return t_free
+
+
 def layer_frequency(speed, mult=1.0, fader_mult=1.0):
     """Cycles par seconde d'une couche d'effet, depuis sa VITESSE 0-100.
 
@@ -1210,7 +1245,7 @@ _CHANNEL_TARGET_GROUPS = {"A": "face", "B": "lat", "C": "contre",
                           "G": "groupe_g", "H": "groupe_h"}
 
 
-def channel_layer_outputs(layers, projectors, t, allowed_groups=None):
+def channel_layer_outputs(layers, projectors, t, allowed_groups=None, t_free=None):
     """Valeurs des couches « Canal » à l'instant de phase `t`.
 
     Retourne {id(proj): {n° de canal (1 = premier): 0-255}}.
@@ -1229,6 +1264,7 @@ def channel_layer_outputs(layers, projectors, t, allowed_groups=None):
     les ignore, comme dans le moteur.
     """
     out = {}
+    t_glob = t
     layers = [l for l in (layers or []) if _layer_get(l, 'attribute') == "Canal"]
     if not layers or not projectors:
         return out
@@ -1267,6 +1303,7 @@ def channel_layer_outputs(layers, projectors, t, allowed_groups=None):
         if n == 0:
             continue
 
+        t         = layer_time(layer, t_glob, t_free)   # case GÉN
         freq      = layer_frequency(_layer_get(layer, 'speed', 50))
         size      = float(_layer_get(layer, 'size', 100) or 0)
         spread    = float(_layer_get(layer, 'spread', 0) or 0)
@@ -1345,7 +1382,7 @@ def gradient_layer_spec(layer):
         speed=layer_frequency(_layer_get(layer, 'speed', 50)))
 
 
-def gradient_layer_outputs(layers, projectors, all_projectors, t):
+def gradient_layer_outputs(layers, projectors, all_projectors, t, t_free=None):
     """Couleurs des couches « Dégradé » (pixel map) à l'instant de phase `t`.
 
     Retourne {id(couche): {id(proj): (r, g, b) en 0-1}}.
@@ -1399,7 +1436,7 @@ def gradient_layer_outputs(layers, projectors, all_projectors, t):
             [(getattr(p, 'canvas_x', None), getattr(p, 'canvas_y', None)) for p in cibles],
             spec)
         amp = max(0.0, float(_layer_get(layer, 'size', 100) or 0)) / 100.0
-        turns = float(spec.speed or 0.0) * float(t)
+        turns = float(spec.speed or 0.0) * float(layer_time(layer, t, t_free))  # case GÉN
         d = out.setdefault(id(layer), {})
         for p, s in zip(cibles, pos):
             val = output_for(spec, s, turns, is_wheel_fixture(p))

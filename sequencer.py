@@ -1217,6 +1217,11 @@ class LiveModePanel(QWidget):
         self._movement_speed     = 50
         self._movement_size      = 70
         self._movement_duration  = 40         # durée en % (0-100)
+        # Demande client Chris (10/12/2026) : en IA, des lyres qui ne bougent
+        # pas (FIXE : elles restent sur leur position, pad POS compris) et qui
+        # font toutes la même chose en même temps (SYNCHRO : plus de décalage).
+        self._movement_fixed     = False
+        self._movement_sync      = False
         # ── Couleurs lyres (pool + cycle, même principe que mouvements) ────
         # Quatre teintes OPPOSEES (0/120/240/300 deg), pas quatre chaudes.
         # L'ancien defaut rouge/orange/jaune/ambre tient dans 60 deg de
@@ -1345,6 +1350,14 @@ class LiveModePanel(QWidget):
         return self._movement_duration
 
     @property
+    def movement_fixed(self) -> bool:
+        return self._movement_fixed
+
+    @property
+    def movement_sync(self) -> bool:
+        return self._movement_sync
+
+    @property
     def color_restrict(self) -> bool:
         return self._color_restrict
 
@@ -1422,6 +1435,8 @@ class LiveModePanel(QWidget):
                 'mov_speed':        self._movement_speed,
                 'mov_size':         self._movement_size,
                 'mov_duration':     self._movement_duration,
+                'mov_fixed':        self._movement_fixed,
+                'mov_sync':         self._movement_sync,
                 'gobo_pool':        list(self._gobo_pool),
                 # Taille de la roue symbolique à l'écriture : les pools sont des
                 # INDICES, pas des valeurs DMX. Cf. la migration dans le
@@ -1476,6 +1491,8 @@ class LiveModePanel(QWidget):
             self._movement_speed    = int(cfg.get('mov_speed', self._movement_speed))
             self._movement_size     = int(cfg.get('mov_size', self._movement_size))
             self._movement_duration = int(cfg.get('mov_duration', self._movement_duration))
+            self._movement_fixed    = bool(cfg.get('mov_fixed', self._movement_fixed))
+            self._movement_sync     = bool(cfg.get('mov_sync', self._movement_sync))
             # ⚠️ Migration 8 → 16 slots : un panneau enregistré avant
             # l'élargissement gardait ses index tels quels et serait reparti sur
             # la moitié basse de la roue - d'autres gobos qu'à l'enregistrement.
@@ -2591,6 +2608,36 @@ class LiveModePanel(QWidget):
         dur_h.addWidget(dur_val_m)
         sliders_row.addLayout(dur_h)
         vbox.addLayout(sliders_row)
+
+        # FIXE / SYNCHRO : deux bascules indépendantes des tuiles. FIXE garde
+        # le motif choisi en réserve : on le retrouve en le décochant.
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(6)
+        _opt_style = (
+            "QPushButton{background:#1a1030;color:#776699;border:1px solid #2a2040;"
+            "border-radius:5px;padding:4px 10px;font-size:10px;font-weight:bold;}"
+            "QPushButton:checked{background:#2a1450;color:#ddccff;border-color:#aa77ff;}"
+            "QPushButton:hover{border-color:#6622ee;}"
+        )
+
+        def _make_opt(txt, tip, attr):
+            b = QPushButton(txt)
+            b.setCheckable(True)
+            b.setChecked(bool(getattr(self, attr)))
+            b.setToolTip(tip)
+            b.setStyleSheet(_opt_style)
+            b.setCursor(Qt.PointingHandCursor)
+            b.toggled.connect(lambda v, a=attr: (setattr(self, a, bool(v)),
+                                                 self._request_save()))
+            opts_row.addWidget(b)
+            return b
+
+        self._mov_fixed_btn = _make_opt(tr("lv_mov_fixed"), tr("lv_mov_fixed_tip"),
+                                        '_movement_fixed')
+        self._mov_sync_btn  = _make_opt(tr("lv_mov_sync"), tr("lv_mov_sync_tip"),
+                                        '_movement_sync')
+        opts_row.addStretch(1)
+        vbox.addLayout(opts_row)
         return w
 
     # ── Page 1 : Dimmer par groupe ───────────────────────────────────────────

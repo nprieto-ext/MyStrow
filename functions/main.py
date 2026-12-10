@@ -5855,7 +5855,7 @@ _BOITIER_STRIPE_FIELDS = ("boitier_stripe_sub", "boitier_stripe_prev_end",
                           "boitier_stripe_until")
 
 
-def _boitier_reprendre(uid: str, serial: str, new_email: str) -> bool:
+def _boitier_reprendre(uid: str, serial: str, new_email: str, mail: bool = True) -> bool:
     """Retire à `uid` la licence apportée par le boîtier `serial`.
 
     Même résultat que le bouton « Retour boîtier » d'admin_panel.py : la
@@ -5932,7 +5932,7 @@ def _boitier_reprendre(uid: str, serial: str, new_email: str) -> bool:
     except Exception as e:
         print(f"[boitier] Brevo : {e}")
     try:
-        if email:
+        if email and mail:
             _email_boitier_transfere(email, serial, new_exp, new_plan, lang)
     except Exception as e:
         print(f"[boitier] email de transfert non parti pour {email} : {e}")
@@ -6635,6 +6635,131 @@ def boitier_enregistrer(req: https_fn.Request) -> https_fn.Response:
     except Exception as e:
         traceback.print_exc()
         print(f"[boitier_enregistrer] erreur : {e}")
+        return _rep({"ok": False, "error": "server"}, 500)
+
+
+# --- MyStrowFan : onglet Retours ---------------------------------------------
+#
+# Un boîtier revenu chez Fanny (retour Amazon, rétractation) : elle le branche
+# (MS-DMY, reconnu par son identifiant USB) ou tape le numéro de l'autocollant
+# (anciens MS-DMX à carte). « info » dit seulement s'il a été activé et quand,
+# jamais par qui. « retour » fait la même chose que le bouton « Retour boîtier »
+# de l'admin : la licence du client revient à son état d'avant l'activation
+# (_boitier_reprendre, abonné Stripe et licence à vie protégés), le boîtier
+# redevient activable, le code de la carte est révoqué. Pas de mail au client,
+# comme depuis l'admin : il a renvoyé le boîtier et a été remboursé.
+
+@https_fn.on_request(max_instances=3)
+def boitier_retour(req: https_fn.Request) -> https_fn.Response:
+    """POST {"action": "info"|"retour", "usb_id": ... ou "serial": ...}
+    En-tête X-Poste-Key obligatoire."""
+    _H = {"Content-Type": "application/json"}
+
+    def _rep(payload: dict, status: int = 200) -> https_fn.Response:
+        return https_fn.Response(json.dumps(payload), status=status, headers=_H)
+
+    if req.method != "POST":
+        return _rep({"ok": False, "error": "method"}, 405)
+    ip = (req.headers.get("X-Forwarded-For", "") or "").split(",")[0].strip()
+    poste_ref, poste = _fan_poste(req.headers.get("X-Poste-Key", ""))
+    if poste_ref is None:
+        _act_throttle_ok(ip)
+        return _rep({"ok": False, "error": "bad_key"}, 401)
+    try:
+        body = json.loads(req.get_data() or b"{}")
+    except Exception:
+        return _rep({"ok": False, "error": "bad_json"}, 400)
+
+    action = body.get("action") or ""
+    if action not in ("info", "retour"):
+        return _rep({"ok": False, "error": "bad_action"}, 400)
+    nom_poste = str(poste.get("nom") or "poste")[:40]
+    usb_id = "".join(c for c in str(body.get("usb_id") or "").upper() if c.isalnum())
+    serial_saisi = _act_normalize_serial(str(body.get("serial") or ""))
+    now = time.time()
+
+    try:
+        db = _get_db()
+        boitiers = db.collection("boitiers")
+        snap = None
+        if usb_id:
+            if not _USB_ID_RE.match(usb_id):
+                return _rep({"ok": False, "error": "bad_usb_id"}, 400)
+            found = boitiers.where("usb_id", "==", usb_id).limit(1).get()
+            snap = found[0] if found else None
+        elif serial_saisi:
+            s = boitiers.document(serial_saisi).get()
+            snap = s if s.exists else None
+        else:
+            return _rep({"ok": False, "error": "bad_serial"}, 400)
+        if snap is None:
+            return _rep({"ok": False, "error": "unknown"}, 404)
+
+        serial = snap.id
+        d = snap.to_dict() or {}
+        holder = str(d.get("activated_uid") or "")
+        months = int(d.get("months") or 0) if serial.startswith("MS-DMY") else 0
+        vue = {"serial": serial, "months": months,
+               "activated": bool(holder),
+               "activated_utc": float(d.get("activated_utc") or 0),
+               "returned_utc": float(d.get("returned_utc") or 0),
+               "dmy": serial.startswith("MS-DMY")}
+
+        if action == "info":
+            return _rep({"ok": True, **vue})
+
+        if holder.startswith("pending:"):
+            # Activation en cours à l'instant : on ne se croise pas avec elle.
+            return _rep({"ok": False, "error": "busy"}, 409)
+        if vue["returned_utc"] and now - vue["returned_utc"] < 3600:
+            # Double clic, ou deux postes : le stock ne prend pas +2.
+            return _rep({"ok": False, "error": "deja_retourne", **vue}, 409)
+        if not holder:
+            # Jamais activé : rien à reprendre, il rentre juste en stock.
+            snap.reference.set({
+                "returned_utc": now,
+                "history": firestore.ArrayUnion([{
+                    "evt": "retour client (jamais activé)", "utc": now,
+                    "usb_id": str(d.get("usb_id") or ""),
+                    "poste": f"MyStrowFan · {nom_poste}"}]),
+            }, merge=True)
+            if vue["dmy"]:
+                _stock_fanny_bouger(db, **{_STOCK_PILE_OFFRE.get(months, "boitier"): 1})
+            print(f"[boitier_retour] {nom_poste} : {serial} rentré, jamais activé")
+            vue.update({"returned_utc": now, "code_revoque": False, "carte_neuve": False})
+            return _rep({"ok": True, **vue})
+
+        lic_snap = db.collection("licenses").document(holder).get()
+        lic = (lic_snap.to_dict() or {}) if lic_snap.exists else {}
+        code = str(lic.get("boitier_code") or d.get("activation_code") or "")
+        email = str(d.get("activated_email") or lic.get("email") or "")
+
+        repris = _boitier_reprendre(holder, serial, f"retour MyStrowFan · {nom_poste}",
+                                    mail=False)
+        snap.reference.set({
+            "activated_uid": "", "activated_email": "",
+            "returned_utc": now, "returned_email": email,
+            "history": firestore.ArrayUnion([{
+                "evt": "retour client" + ("" if repris else " (licence déjà reprise)"),
+                "utc": now, "usb_id": str(d.get("usb_id") or ""),
+                "poste": f"MyStrowFan · {nom_poste}"}]),
+        }, merge=True)
+        if code:
+            db.collection("activation_codes").document(code).set({
+                "status": "revoked", "revoked_utc": now, "revoked_email": email,
+            }, merge=True)
+        if vue["dmy"]:
+            # Le boîtier est de nouveau sur l'étagère de Fanny, dans son offre.
+            _stock_fanny_bouger(db, **{_STOCK_PILE_OFFRE.get(months, "boitier"): 1})
+        print(f"[boitier_retour] {nom_poste} : {serial} repris à {email or holder}"
+              f" (licence {'reprise' if repris else 'déjà sans ce boîtier'})"
+              + (f", code {code} révoqué" if code else ""))
+        vue.update({"activated": False, "returned_utc": now,
+                    "code_revoque": bool(code), "carte_neuve": not vue["dmy"]})
+        return _rep({"ok": True, **vue})
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[boitier_retour] erreur : {e}")
         return _rep({"ok": False, "error": "server"}, 500)
 
 

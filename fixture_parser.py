@@ -856,6 +856,10 @@ def _parse_ma3_channels(channel_type_elements) -> tuple:
     # besoin de savoir si le faisceau a déjà sa couleur pour trancher entre
     # « le rouge du projecteur » et « le rouge de la couronne ».
     deja_poses = set()
+    # Canaux fins dont le type n'a pas d'équivalent « Fine » (dimmer, zoom,
+    # couleur, couteaux…) : ils occupent une adresse DMX même si MyStrow ne
+    # les pilote pas.
+    fins_sans_type = []
 
     for ct in channel_type_elements:
         attr   = (ct.get("attribute") or ct.get("Attribute") or "").upper().strip()
@@ -924,16 +928,20 @@ def _parse_ma3_channels(channel_type_elements) -> tuple:
 
         items.append((ch_index, ch_type, libelle))
 
-        # Canal fine (PanFine / TiltFine)
+        # Canal fine : PanFine / TiltFine quand le type en a un, sinon le canal
+        # est mis de côté (voir `fins_sans_type` après la boucle).
         if fine is not None:
             fine_type = _FINE_MAP.get(ch_type)
-            if fine_type:
-                try:
-                    fine_idx = int(fine)
-                    items.append((fine_idx, fine_type,
-                                  f"{libelle} (fin)" if libelle else ""))
-                except ValueError:
-                    pass
+            try:
+                fine_idx = int(fine)
+            except ValueError:
+                fine_idx = None
+            if fine_idx is not None:
+                fine_lib = f"{libelle} (fin)" if libelle else ""
+                if fine_type:
+                    items.append((fine_idx, fine_type, fine_lib))
+                else:
+                    fins_sans_type.append((fine_idx, "Unused", fine_lib))
 
         # ── `default=` : moissonné pour le SEUL type « Mode » ───────────────
         #
@@ -988,6 +996,30 @@ def _parse_ma3_channels(channel_type_elements) -> tuple:
         #
         # `channel_defaults` reste alimenté explicitement là où il a un sens
         # (éditeur de roue de couleurs, réglage manuel dans le patch).
+
+    # ⚠️ Le profil est une liste POSITIONNELLE : l'entrée i part sur l'adresse
+    # i+1 de l'appareil. Compacter les canaux décalait donc tout ce qui suit un
+    # trou. Deux trous existent dans les fichiers constructeur :
+    #   - un canal fin sans équivalent MyStrow (DIM fine=12, ZOOM fine=…) ;
+    #   - une adresse que le fichier ne décrit pas du tout (canal 13 absent
+    #     sur la Phocea Nemo 200W, canaux 6-8 sur la Tampa 450W).
+    # Sur la Phocea Volcano 54 CH, 21 canaux fins sautés décalaient tout dès le
+    # canal 12 : le patch envoyait la couleur dans les couteaux.
+    #
+    # On ne recale que si chaque adresse est unique. Les fichiers pixel
+    # déclarent un module par cellule avec des offsets RELATIFS au module :
+    # leurs adresses se répètent, et leur profil garde la forme d'avant
+    # (cf. `detect_sections`, qui travaille sur ces mêmes modules).
+    complet = items + fins_sans_type
+    adresses = [i for i, _, _ in complet]
+    if complet and len(adresses) == len(set(adresses)) and min(adresses) >= 1:
+        occupees = {i: (ch, lb) for i, ch, lb in complet}
+        profil, libelles = [], []
+        for i in range(1, max(adresses) + 1):
+            ch, lb = occupees.get(i, ("Unused", f"CH{i} (non utilisé)"))
+            profil.append(ch)
+            libelles.append(lb)
+        return profil, defaults, libelles
 
     items.sort(key=lambda x: x[0])
     return [ch for _, ch, _lb in items], defaults, [lb for _, _, lb in items]

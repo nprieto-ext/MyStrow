@@ -1135,12 +1135,19 @@ class ArtNetDMX:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _build_pro_packet(dmx_universe):
-        """Construit le paquet ENTTEC Pro : SOM + label 6 + size + start_code + data + EOM."""
+    def _build_pro_packet(dmx_universe, port=0):
+        """Construit le paquet ENTTEC Pro : SOM + label + size + start_code + data + EOM.
+
+        port 0 -> label 6 (sortie unique ENTTEC, inchangé depuis toujours) ;
+        port 1 -> label 101, sortie 2 selon la convention DMXking, reprise par
+        le boîtier MyStrow 2 univers. Un boîtier 1 univers ou un ENTTEC ignore
+        ce label sans rien casser.
+        """
+        label = 101 if port == 1 else 6
         data = bytes(dmx_universe[:512])
         size = len(data) + 1          # start code (0x00) + données
         return (
-            bytes([0x7E, 6, size & 0xFF, (size >> 8) & 0xFF, 0x00])
+            bytes([0x7E, label, size & 0xFF, (size >> 8) & 0xFF, 0x00])
             + data
             + bytes([0xE7])
         )
@@ -1210,6 +1217,11 @@ class ArtNetDMX:
                 try:
                     with self._dmx_lock:
                         pkt = self._build_pro_packet(self.dmx_data[0])
+                        # Univers 2 -> sortie 2 (boîtier 2 univers), seulement
+                        # s'il sert : un boîtier 1 univers n'a pas à recevoir
+                        # 518 octets inutiles toutes les 40 ms.
+                        if self._univers2_utilise():
+                            pkt += self._build_pro_packet(self.dmx_data[1], port=1)
                     ser.write(pkt)
                     # flush() = tcdrain sur macOS/Linux, SANS délai : il attend
                     # indéfiniment un port qui ne lit pas. Un paquet Pro n'a pas
@@ -1243,6 +1255,19 @@ class ArtNetDMX:
             remaining = 0.040 - elapsed
             if remaining > 0.001:
                 time.sleep(remaining)
+
+    def _univers2_utilise(self):
+        """Vrai si un projecteur est patché sur l'univers 2 (index 1).
+
+        Lu depuis le thread d'envoi pendant que l'interface peut repatcher :
+        un dict modifié en cours de lecture lève RuntimeError, qui fermerait le
+        port série dans _pro_loop. On saute alors l'univers 2 une trame -- le
+        boîtier répète la précédente, rien ne se voit.
+        """
+        try:
+            return any(int(u) == 1 for u in list(self.projector_universes.values()))
+        except Exception:
+            return False
 
     def _send_enttec_pro(self):
         """Maintenu pour compatibilité - le thread dédié gère l'envoi réel."""

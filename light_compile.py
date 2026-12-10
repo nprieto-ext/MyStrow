@@ -177,7 +177,7 @@ def compiler(win, sequence: dict, zones_idx: list, strobe_de):
     `zones_idx` : index des fixtures MyStrow Light dans win.projectors.
     `strobe_de(proj)` : valeur du canal strobe (crowd_link.CrowdLink._strobe).
     """
-    from core import is_projector_track, fx_fader_mult, apply_special_block
+    from core import is_projector_track, fx_fader_mult, apply_special_block, FREE_CLOCK_MULT
     from light_timeline import (xfade_resolve, xfade_dict_get, reset_beam_channels,
                                 apply_seq_memories_htp)
     clips = sequence.get("clips") or []
@@ -272,6 +272,8 @@ def compiler(win, sequence: dict, zones_idx: list, strobe_de):
                 debut_effet = t
             if cfg_effet:
                 bac._effect_clock = (t - debut_effet) / 1000.0 * fx_fader_mult(cfg_effet["speed_override"])
+                # Couches « GÉN » décochées : horloge libre, sans la vitesse du clip.
+                bac._effect_clock_free = (t - debut_effet) / 1000.0 * FREE_CLOCK_MULT
                 bac._effect_clock_ts = None     # → dt = 0 : t = notre horloge, pas time.monotonic
                 bac.effect_t0 = 0
                 bac.active_effect = cfg_effet["name"]
