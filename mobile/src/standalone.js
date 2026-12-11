@@ -379,6 +379,33 @@
   let liveHook = null;                              // live.js : {active(), apply(states)}
   const frame = new Uint8Array(512);
   let lastSent = "", lastStates = [];
+  // Fondu entre deux looks (mémoires, ambiances Live) : on part de ce qui
+  // sortait (lastStates) et on glisse vers la cible, couleur × niveau et visée.
+  let xfade = null;                                 // {from: [{ec, level, pan, tilt}], t0, dur (ms)}
+  function startFade(sec) {
+    const dur = Math.max(0, +sec || 0) * 1000;
+    if (!dur || !lastStates.length) { xfade = null; return; }
+    xfade = { t0: performance.now(), dur, from: lastStates.map((s) => s && {
+      ec: s.muted ? [0, 0, 0] : (s.fx ? s.fx.slice() : Engine.hexToRgb(s.color).map((c) => Math.trunc(c * (s.level || 0) / 100))),
+      level: s.muted ? 0 : (s.level || 0), pan: s.pan, tilt: s.tilt }) };
+  }
+  function applyFade(states) {
+    if (!xfade) return;
+    const k = Math.min(1, (performance.now() - xfade.t0) / xfade.dur);
+    if (k >= 1) { xfade = null; setTimeout(runTimer, 0); return; }
+    const e = k * k * (3 - 2 * k);                   // départ et arrivée en douceur
+    const mix = (a, b) => a + (b - a) * e;
+    states.forEach((s, i) => {
+      const f = xfade.from[i];
+      if (!s || !f) return;
+      const to = s.muted ? [0, 0, 0] : (s.fx || Engine.hexToRgb(s.color).map((c) => Math.trunc(c * (s.level || 0) / 100)));
+      s.fx = to.map((v, j) => Math.trunc(mix(f.ec[j], v)));
+      s.level = Math.round(mix(f.level, s.muted ? 0 : (s.level || 0)));
+      s.muted = false;
+      if (f.pan != null && s.pan != null) s.pan = Math.trunc(mix(f.pan, s.pan));
+      if (f.tilt != null && s.tilt != null) s.tilt = Math.trunc(mix(f.tilt, s.tilt));
+    });
+  }
   function baseStates() {
     const mems = activeMems();
     return { mems, states: projectors.map((p, i) => fixtureState(p, i, mems)) };
@@ -405,6 +432,7 @@
     return finishOutput(states);
   }
   function finishOutput(states) {
+    applyFade(states);
     // FLASH / NOIR maintenus de l'onglet LIVE : par-dessus tout le reste.
     if (hold.black) states.forEach((s) => { s.level = 0; delete s.fx; });
     else if (hold.flash) states.forEach((s) => {
@@ -634,7 +662,7 @@
   let fxTimer = null;
   function runTimer() {
     const mems = activeMems();
-    const need = !!preview || !!(liveHook && liveHook.active()) || play.fxStack.length > 0 || Object.keys(effectiveQfx(mems)).length > 0
+    const need = !!preview || !!xfade || !!(liveHook && liveHook.active()) || play.fxStack.length > 0 || Object.keys(effectiveQfx(mems)).length > 0
       || mems.some((x) => x.mem.effect && (x.mem.effect.layers || []).length);
     if (need && !fxTimer) fxTimer = setInterval(() => refresh(false), 25);
     if (!need && fxTimer) { clearInterval(fxTimer); fxTimer = null; }
@@ -680,7 +708,9 @@
   }
   function recordMemory(m, row) {
     const { states } = baseStates();
+    const old = play.memories[memKey(row, m)] || {};   // fondu / enchaînement gardés au réenregistrement
     play.memories[memKey(row, m)] = {
+      fade: old.fade || 0, follow: old.follow || 0,
       v: 2,
       projectors: projectors.map((p, i) => {
         const s = states[i], o = p.override || {};
@@ -722,21 +752,43 @@
     const mem = play.memories[k];
     if (!mem) return;
     if (play.memRows[m] === row) {                  // réappui = éteint
+      startFade(mem.fade);
       delete play.memRows[m];
+      clearTimeout(followTimers[m]);
       // Plus aucune mémoire : les couleurs qu'elle recouvrait s'éteignent
       // avec elle (le PC noircit tout au dernier pad mémoire éteint).
       if (!Object.keys(play.memRows).length) {
         Object.keys(play.active).forEach((gi) => { if ((play.groupTs[gi] || 0) < play.memTs) delete play.active[gi]; });
       }
     } else {
+      startFade(mem.fade);
       play.memRows[m] = row;
       play.memTs = Date.now();
+      scheduleFollow(m, row);
       if (memLevel(m) === 0) toast("Fader MEM " + (m + 1) + " à zéro : montez-le pour voir la mémoire");
       memoryTakesEffect(mem);
       applyMemoryBeams();
     }
     fxChanged();
   }
+
+  // Enchaînement : une mémoire réglée « suivante après X s » passe seule à la
+  // mémoire suivante de sa colonne (après la dernière : retour à la première).
+  const followTimers = {};
+  function scheduleFollow(m, row) {
+    clearTimeout(followTimers[m]);
+    const mem = play.memories[memKey(row, m)];
+    if (!mem || !(mem.follow > 0)) return;
+    followTimers[m] = setTimeout(() => {
+      if (play.memRows[m] !== row) return;          // déjà changée ou éteinte à la main
+      for (let d = 1; d <= 8; d++) {
+        const r = (row + d) % 8;
+        if (r !== row && play.memories[memKey(r, m)]) { memoryPad(m, r); savePlay(); refresh(true); return; }
+      }
+    }, mem.follow * 1000);
+  }
+  const secText = (v) => (v > 0 ? String(v).replace(".", ",") + " s" : "aucun");
+  const parseSec = (v) => { const n = parseFloat(String(v).replace(",", ".")); return isFinite(n) && n > 0 ? Math.min(600, Math.round(n * 10) / 10) : 0; };
 
   // ── Positions (colonnes POS) ───────────────────────────────────────────────
   function posPad(pc, row) {
@@ -1387,12 +1439,16 @@
     '<div class="row"><button type="button" class="no">Annuler</button><button type="submit" class="ok">OK</button></div></form>';
   document.body.appendChild(ask);
   let askCb = null;
-  function askText(title, value, cb) {
+  // `num` : clavier numérique (secondes du fondu…). Le texte proposé est
+  // sélectionné : on tape directement la nouvelle valeur.
+  function askText(title, value, cb, num) {
     askCb = cb;
+    const inp = ask.querySelector("input");
     ask.querySelector("label").textContent = title;
-    ask.querySelector("input").value = value || "";
+    inp.value = value || "";
+    inp.inputMode = num ? "decimal" : "text";
     ask.hidden = false;
-    setTimeout(() => ask.querySelector("input").focus(), 50);
+    setTimeout(() => { inp.focus(); inp.select(); }, 50);
   }
   ask.querySelector("form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1765,6 +1821,19 @@
       const k = memKey(r, s.mem_col);
       if (!play.memories[k]) return;
       openMenu("Mémoire " + (s.mem_col + 1) + "." + (r + 1), [
+        ["Fondu : " + secText(play.memories[k].fade), () => askText("Temps de fondu en secondes (0 = direct)", String(play.memories[k].fade || 0).replace(".", ","), (v) => {
+          play.memories[k].fade = parseSec(v); savePlay(); toast("Fondu : " + secText(play.memories[k].fade));
+        }, true)],
+        ["Enchaîner : " + (play.memories[k].follow > 0 ? "suivante après " + secText(play.memories[k].follow) : "non"), () => askText("Passer à la mémoire suivante après (secondes, 0 = non)", String(play.memories[k].follow || 0).replace(".", ","), (v) => {
+          play.memories[k].follow = parseSec(v); savePlay();
+          if (play.memRows[s.mem_col] === r) scheduleFollow(s.mem_col, r);
+          toast(play.memories[k].follow ? "Enchaînement : suivante après " + secText(play.memories[k].follow) : "Enchaînement coupé");
+        }, true)],
+        ["Ce fondu pour toutes les mémoires", () => {
+          const f = play.memories[k].fade || 0;
+          Object.values(play.memories).forEach((x) => { if (x) x.fade = f; });
+          savePlay(); toast("Fondu de " + secText(f) + " sur toutes les mémoires");
+        }],
         ["Remplacer par ce qui joue", () => { recordMemory(s.mem_col, r); savePlay(); allPads(); refresh(true); toast("Mémoire remplacée"); }],
         ["Effacer la mémoire", () => {
           delete play.memories[k];
