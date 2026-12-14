@@ -1234,7 +1234,7 @@ class ExtWindow(QMainWindow):
             on = bool(getattr(owner, "_mem_rec_mode", False))
             self._flash_status("REC " + (tr("ext3_045") if on else tr("ext3_046")))
         elif t == "tap_tempo":
-            owner._tap_tempo()
+            owner._tap_tempo(momentary=False)
             self._flash_status("Tap tempo")
         elif t == "go_next":
             owner._go_advance()

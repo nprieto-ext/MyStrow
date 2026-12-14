@@ -413,7 +413,10 @@ class _Swatch(QAbstractButton):
         self.hx = hx; self.update()
 
     def set_small(self, small):
-        s = 32 if small else 44
+        # small : False = 44 px, True = 32 px, "tiny" = 24 px (palettes de
+        # 4 couleurs et plus : à 32 px + flèches, Arc-en-ciel poussait la
+        # grille des palettes hors du panneau, boutons coupés à droite).
+        s = 24 if small == "tiny" else 32 if small else 44
         if self.width() != s:
             self.setFixedSize(s, s)
 
@@ -882,13 +885,14 @@ class PixelMapDialog(QDialog):
         self._sws = []
         stops = self.spec.stops or ["#ffffff"]
         n = len(stops)
+        tiny = n >= 4
         for k, hx in enumerate(stops):
-            if k:
+            if k and not tiny:
                 self._sw_lay.addWidget(_ArrowSep(small=n > 2))
             tip = (tr("pxm_color_tip") if k == 0 else
                    tr("pxm_back_tip") if k == n - 1 else tr("pxm_color_n", n=k + 1))
             w = _Swatch(hx, tip)
-            w.set_small(n > 2)
+            w.set_small("tiny" if tiny else n > 2)
             w.clicked.connect(lambda _=False, i=k: self._pick_color(i))
             self._sw_lay.addWidget(w)
             self._sws.append(w)

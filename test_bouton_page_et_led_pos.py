@@ -42,6 +42,11 @@ class FauxWinPage:
 
     _tap_tempo      = mw.MainWindow._tap_tempo
     _tap_next_page  = mw.MainWindow._tap_next_page
+    _tap_page_press = mw.MainWindow._tap_page_press
+    _tap_page_long  = mw.MainWindow._tap_page_long
+    _tap_page_commit_short = mw.MainWindow._tap_page_commit_short
+    _TAP_PAGE_LONG_MS = mw.MainWindow._TAP_PAGE_LONG_MS
+    _tap_tempo_released = mw.MainWindow._tap_tempo_released
     _flash_begin    = mw.MainWindow._flash_begin
     _flash_end      = mw.MainWindow._flash_end
     _flash_level    = mw.MainWindow._flash_level
@@ -58,6 +63,13 @@ class FauxWinPage:
     def _next_bank_page(self):
         # Copie conforme de MainWindow._next_bank_page, sans l'UI derriere.
         self._bank_page_idx = (self._bank_page_idx + 1) % len(self._bank_pages)
+
+    def _prev_bank_page(self):
+        self._bank_page_idx = (self._bank_page_idx - 1) % len(self._bank_pages)
+
+    def appui_court(self):
+        self._tap_tempo()
+        self._tap_tempo_released()
 
     def _show_mem_toast(self, text):
         self.toasts.append(text)
@@ -89,25 +101,25 @@ class ModePage(unittest.TestCase):
 
     def test_un_appui_fait_plus_un(self):
         w = FauxWinPage(n_pages=3)
-        w._tap_tempo()
+        w.appui_court()
         self.assertEqual(w._bank_page_idx, 1)
-        w._tap_tempo()
+        w.appui_court()
         self.assertEqual(w._bank_page_idx, 2)
 
     def test_apres_la_derniere_on_revient_a_la_premiere(self):
         w = FauxWinPage(n_pages=3)
         for _ in range(3):
-            w._tap_tempo()
+            w.appui_court()
         self.assertEqual(w._bank_page_idx, 0)
 
     def test_le_numero_de_page_est_annonce(self):
         w = FauxWinPage(n_pages=4)
-        w._tap_tempo()
+        w.appui_court()
         self.assertEqual(w.toasts[-1], "PAGE 2/4")
 
     def test_une_seule_page_previent_au_lieu_de_boucler(self):
         w = FauxWinPage(n_pages=1)
-        w._tap_tempo()
+        w.appui_court()
         self.assertEqual(w._bank_page_idx, 0)
         self.assertEqual(w.logs[-1][0], "warn")
         self.assertEqual(w.toasts, [])
@@ -115,13 +127,13 @@ class ModePage(unittest.TestCase):
     def test_sans_page_du_tout_rien_ne_casse(self):
         w = FauxWinPage(n_pages=1)
         w._bank_pages = []
-        w._tap_tempo()
+        w.appui_court()
         self.assertEqual(w.logs[-1][0], "warn")
 
     def test_la_page_n_est_pas_un_momentane(self):
         """Relacher le bouton ne doit rien declencher en mode PAGE."""
         w = FauxWinPage(n_pages=3)
-        w._tap_tempo()
+        w.appui_court()
         self.assertIsNone(w._flash_kind)
 
     def test_les_autres_modes_ne_changent_pas_de_page(self):
@@ -135,6 +147,50 @@ class ModePage(unittest.TestCase):
             except AttributeError:
                 pass          # TAP BPM va plus loin que ce faux objet
             self.assertEqual(w._bank_page_idx, 0, mode)
+
+
+    def test_rien_avant_le_relache(self):
+        """L'appui seul ne change rien : on attend de savoir s'il est long."""
+        w = FauxWinPage(n_pages=3)
+        w._tap_tempo()
+        self.assertEqual(w._bank_page_idx, 0)
+        w._tap_tempo_released()
+        self.assertEqual(w._bank_page_idx, 1)
+
+    def test_appui_long_fait_moins_un_et_boucle(self):
+        w = FauxWinPage(n_pages=3)
+        w._tap_tempo()
+        w._tap_page_long()               # le delai est atteint
+        self.assertEqual(w._bank_page_idx, 2)
+        self.assertEqual(w.toasts[-1], "PAGE 3/3")
+        w._tap_tempo_released()          # le relache ne refait pas +1
+        self.assertEqual(w._bank_page_idx, 2)
+
+    def test_appui_long_par_le_vrai_timer(self):
+        import time as _t
+        w = FauxWinPage(n_pages=3)
+        w._bank_page_idx = 1
+        w._tap_tempo()
+        fin = _t.monotonic() + 2
+        while w._bank_page_idx == 1 and _t.monotonic() < fin:
+            _app.processEvents()
+            _t.sleep(0.02)
+        self.assertEqual(w._bank_page_idx, 0)
+        w._tap_tempo_released()
+        self.assertEqual(w._bank_page_idx, 0)
+
+    def test_relache_manquant_compte_comme_court(self):
+        w = FauxWinPage(n_pages=3)
+        w._tap_tempo()
+        w._tap_tempo()                   # pas de relache entre les deux
+        self.assertEqual(w._bank_page_idx, 1)
+        w._tap_tempo_released()
+        self.assertEqual(w._bank_page_idx, 2)
+
+    def test_ecran_externe_sans_relache_fait_plus_un(self):
+        w = FauxWinPage(n_pages=3)
+        w._tap_tempo(momentary=False)
+        self.assertEqual(w._bank_page_idx, 1)
 
 
 # ══════════════════════════════════════════════════════════════════════════

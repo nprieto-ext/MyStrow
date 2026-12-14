@@ -169,6 +169,12 @@ class Projector:
         # minuscules. Purement visuel - la position d'accroche, elle, ne bouge
         # pas : seule la lentille suit le corps, et le faisceau part d'elle.
         self.fixture_scale = 100.0
+        # Forme du faisceau dans le plan 3D : 0 = cône (spot, rendu
+        # d'origine), 1 = beam - un tube plein de la largeur de la lentille,
+        # presque parallèle, sans pointe. MyStrow ne peut pas deviner l'optique
+        # d'une lyre (la base de fixtures n'en dit rien) : c'est l'utilisateur
+        # qui la choisit, colonne « Faisceau » du tableau 3D. Purement visuel.
+        self.beam_mode    = 0
         self._dmx_profile = []
 
     # ── Profil DMX ───────────────────────────────────────────────────────────

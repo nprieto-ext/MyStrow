@@ -661,7 +661,7 @@ def _apply_pantilt_meta(proj, src):
 _SCENE3D_META_FIELDS = (
     "pos_3d_x", "pos_3d_z", "fixture_height",
     "body_rotation", "rot3d_x", "rot3d_z",
-    "beam_gain", "beam_angle", "fixture_scale",
+    "beam_gain", "beam_angle", "fixture_scale", "beam_mode",
 )
 
 
@@ -1032,6 +1032,53 @@ _POS_COL_MAX = 5   # 5 colonnes POS × 8 pads = 40 positions max
 # Quatre colonnes auraient été quatre rangements du même unique jeu de pads,
 # pilotant le même état - de la place de surface perdue pour rien.
 _N_BANK_PAGES = 20  # nombre FIXE de pages de layout APC (navigables ◀ ▶)
+
+
+def _default_page_slots(page_idx):
+    """Disposition par défaut de la page `page_idx` : A B C D | MEM, avec des
+    colonnes mémoire PROPRES à la page (page 1 = MEM 1-4, page 2 = MEM 5-8…).
+
+    Avant, les 20 pages étaient 20 copies de « MEM 1-4 » : changer de page ne
+    changeait rien aux 32 pads de droite, on retrouvait les mêmes mémoires
+    partout (retour client, décembre 2026).
+    """
+    slots = [dict(s) for s in AKAI_BANK_PRESETS[0]["slots"]]
+    shift = 4 * page_idx
+    for s in slots:
+        if s.get("type") == "memory":
+            mc = s.get("mem_col", 0) + shift
+            if mc < _MEM_COL_MAX:
+                s["mem_col"] = mc
+                s["label"] = f"MEM {mc + 1}"
+    return slots
+
+
+def _slots_signature(slots):
+    return [(s.get("type"), s.get("group"), s.get("mem_col")) for s in slots]
+
+
+def _spread_default_pages(pages, memories):
+    """Rend leurs propres mémoires aux pages restées sur le gabarit par défaut.
+
+    Une page 2+ encore IDENTIQUE au gabarit « A B C D | MEM 1-4 » (jamais
+    retouchée dans l'éditeur de layout) est ré-adressée sur ses colonnes à elle
+    - seulement si celles-ci sont vides, pour ne jamais masquer une mémoire
+    déjà enregistrée. Rend le nombre de pages modifiées.
+    """
+    ref = _slots_signature(AKAI_BANK_PRESETS[0]["slots"])
+    changed = 0
+    for idx in range(1, len(pages)):
+        if _slots_signature(pages[idx]) != ref:
+            continue
+        new = _default_page_slots(idx)
+        cols = [s["mem_col"] for s in new if s.get("type") == "memory"]
+        if any(mc < len(memories) and any(memories[mc]) for mc in cols):
+            continue
+        if _slots_signature(new) == ref:
+            continue
+        pages[idx][:] = new          # en place : _custom_bank_slots garde son alias
+        changed += 1
+    return changed
 
 # ── Mode LIVE : strobe blanc « intelligent » ─────────────────────────────────
 # Déclenché sur un kick, uniquement dans les sections drop/high. Réglages sortis
@@ -5884,8 +5931,7 @@ class MainWindow(QMainWindow):
         # _bank_pages = liste de dispositions 8-colonnes, navigables en live (◀ ▶).
         # _custom_bank_slots pointe TOUJOURS sur la page active _bank_pages[_bank_page_idx]
         # (invariant : self._custom_bank_slots is self._bank_pages[self._bank_page_idx]).
-        self._bank_pages = [[dict(s) for s in AKAI_BANK_PRESETS[0]["slots"]]
-                            for _ in range(_N_BANK_PAGES)]
+        self._bank_pages = [_default_page_slots(i) for i in range(_N_BANK_PAGES)]
         self._bank_page_idx = 0
         self._custom_bank_slots = self._bank_pages[0]
         # NB : changer de page ne modifie PAS l'état lumineux (surface de contrôle seule).
@@ -16376,21 +16422,60 @@ class MainWindow(QMainWindow):
             return 100
         return value
 
-    def _tap_next_page(self):
-        """Mode PAGE : le bouton bas-droite fait +1 sur les pages de layout.
+    def _tap_next_page(self, step=1):
+        """Mode PAGE : le bouton bas-droite fait +1 (ou -1) sur les pages de layout.
 
-        Même chemin que la flèche ▶ de l'écran (`_next_bank_page`) - pads,
-        faders et LED suivent donc exactement comme un changement de page à la
-        souris. Après la dernière page on revient à la première : un seul bouton
-        suffit à faire le tour.
+        Même chemin que les flèches ◀ ▶ de l'écran (`_next_bank_page` /
+        `_prev_bank_page`) - pads, faders et LED suivent donc exactement comme
+        un changement de page à la souris. Les deux sens bouclent : un seul
+        bouton suffit à faire le tour.
         """
         pages = getattr(self, "_bank_pages", None)
         if not pages or len(pages) < 2:
             self._log_message(tr("tap_page_single"), "warn")
             return
-        self._next_bank_page()
+        if step < 0:
+            self._prev_bank_page()
+        else:
+            self._next_bank_page()
         self._show_mem_toast(f"PAGE {self._bank_page_idx + 1}/{len(pages)}")
         self._log_message(f"{tr('tap_btn_mode_page')} {self._bank_page_idx + 1}", "go")
+
+    # Appui tenu au-delà de ce délai = page PRÉCÉDENTE (au lieu de suivante).
+    _TAP_PAGE_LONG_MS = 500
+
+    def _tap_page_press(self):
+        """Appui en mode PAGE : rien tout de suite, on attend de savoir s'il est long.
+
+        Court (relâché avant `_TAP_PAGE_LONG_MS`) → page +1 au relâchement.
+        Long → page -1 dès que le délai est atteint, sans attendre le relâché :
+        on voit la page changer sous le doigt.
+        """
+        if getattr(self, "_tap_page_pending", False):
+            # Pas de relâché reçu pour l'appui précédent : on le compte comme court.
+            self._tap_page_commit_short()
+        timer = getattr(self, "_tap_page_timer", None)
+        if timer is None:
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._tap_page_long)
+            self._tap_page_timer = timer
+        self._tap_page_pending = True
+        timer.start(self._TAP_PAGE_LONG_MS)
+
+    def _tap_page_long(self):
+        """Délai d'appui long atteint : page -1."""
+        if not getattr(self, "_tap_page_pending", False):
+            return
+        self._tap_page_pending = False
+        self._tap_next_page(-1)
+
+    def _tap_page_commit_short(self):
+        self._tap_page_pending = False
+        timer = getattr(self, "_tap_page_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._tap_next_page(+1)
 
     def _flash_has_memories(self) -> bool:
         """Y a-t-il au moins une mémoire à flasher ?
@@ -16460,17 +16545,26 @@ class MainWindow(QMainWindow):
         self._log_message(tr("tap_flash_off"), "info")
 
     def _tap_tempo_released(self):
-        """Relâchement du bouton bas-droite - seul le flash s'en sert."""
+        """Relâchement du bouton bas-droite - flash, et appui court en mode PAGE."""
+        if getattr(self, "_tap_page_pending", False):
+            self._tap_page_commit_short()
         self._flash_end()
 
-    def _tap_tempo(self):
-        """Appui sur le bouton bas-droite - dispatch selon le mode configuré."""
+    def _tap_tempo(self, momentary=True):
+        """Appui sur le bouton bas-droite - dispatch selon le mode configuré.
+
+        `momentary=False` : l'appelant n'enverra jamais de relâchement (grille
+        écran externe…). En mode PAGE on fait alors +1 tout de suite.
+        """
         mode = self.tap_button_mode
         if mode == "go":
             self._go_advance()
             return
         if mode == "page":
-            self._tap_next_page()
+            if momentary:
+                self._tap_page_press()
+            else:
+                self._tap_next_page()
             return
         if mode in ("flash", "flash_kill"):
             # Un second appui termine le flash : filet de sécurité si le
@@ -20939,7 +21033,7 @@ class MainWindow(QMainWindow):
 
         # Toujours garantir _N_BANK_PAGES pages (padding des configs plus anciens)
         while len(self._bank_pages) < _N_BANK_PAGES:
-            self._bank_pages.append([dict(s) for s in AKAI_BANK_PRESETS[0]["slots"]])
+            self._bank_pages.append(_default_page_slots(len(self._bank_pages)))
         self._bank_page_idx = max(0, min(self._bank_page_idx, len(self._bank_pages) - 1))
         self._custom_bank_slots = self._bank_pages[self._bank_page_idx]
 
@@ -20948,6 +21042,10 @@ class MainWindow(QMainWindow):
                 for mc in range(min(_MEM_COL_MAX, len(mem_data))):
                     for mr in range(min(8, len(mem_data[mc]))):
                         self.memories[mc][mr] = mem_data[mc][mr]
+
+        # Pages 2+ restées sur le gabarit par défaut : toutes pointaient sur
+        # MEM 1-4. On leur rend leurs propres colonnes (si elles sont vides).
+        _spread_default_pages(self._bank_pages, self.memories)
 
         if custom_colors_data and isinstance(custom_colors_data, list):
             for mc in range(min(_MEM_COL_MAX, len(custom_colors_data))):
@@ -31494,6 +31592,7 @@ class MainWindow(QMainWindow):
             'beam_gain':       getattr(proj, 'beam_gain',   100.0),
             'beam_angle':      getattr(proj, 'beam_angle',  100.0),
             'fixture_scale':   getattr(proj, 'fixture_scale', 100.0),
+            'beam_mode':       int(getattr(proj, 'beam_mode', 0) or 0),
             'channel_defaults':   dict(getattr(proj, 'channel_defaults', {})),
             'channel_ranges':     normalize_channel_ranges(getattr(proj, 'channel_ranges', None)),
             # Convention d'obturateur inversée (0 = ouvert). Réglée par
@@ -31563,6 +31662,7 @@ class MainWindow(QMainWindow):
         # à la colonne « Taille » n'a pas la clé, et 0 ferait
         # disparaître le corps de l'appareil.
         p.fixture_scale = float(fd.get('fixture_scale', 100.0) or 100.0)
+        p.beam_mode     = 1 if fd.get('beam_mode') else 0
         if fd.get('fixture_type') in FX_MACHINE_TYPES:
             p.fan_speed = 0
         profile = fd.get('profile', list(DMX_PROFILES['RGBDS']))

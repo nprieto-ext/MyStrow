@@ -377,6 +377,7 @@ const BEAM_FRAG = `
   uniform vec3  uColor;
   uniform float uAlpha;     // intensité globale (niveau du projecteur)
   uniform float uSharp;     // concentration radiale : spot élevé, wash faible
+  uniform float uR0;        // rayon de départ / rayon d'enveloppe : 0 = cône, >0 = beam (tube)
   uniform float uCore;      // sur-brillance du cœur
   uniform float uHaze;      // absorption de la fumée, par mètre
   uniform float uAniso;     // g de Henyey-Greenstein (diffusion avant)
@@ -527,7 +528,10 @@ const BEAM_FRAG = `
 
       float h = 0.5 - p.y;               // 0 = lentille, 1 = bout du faisceau
       if (h <= 0.001 || h > 1.0) continue;
-      float rr = length(p.xz) / h;       // 0 = axe, 1 = bord de l'enveloppe
+      // Cône : l'enveloppe part d'un point (uR0 = 0). Beam : elle part de
+      // toute la lentille (uR0 > 0) et s'ouvre à peine - un tube, pas un
+      // triangle. Sur la géométrie tube, h ne s'annule jamais côté lentille.
+      float rr = length(p.xz) / (uR0 + (1.0 - uR0) * h);   // 0 = axe, 1 = bord
       if (rr > 1.0) continue;
 
       // Profil radial : cœur gaussien + pénombre qui s'éteint sur le bord
@@ -647,6 +651,7 @@ function makeBeamMat(alpha, opts) {
       uColor:    { value: new THREE.Color(1, 1, 1) },
       uAlpha:    { value: alpha },
       uSharp:    { value: opts.sharp !== undefined ? opts.sharp : 8.0 },
+      uR0:       { value: 0.0 },
       uCore:     { value: opts.core  !== undefined ? opts.core  : 0.9 },
       uHaze:     { value: 0.045 },
       uAniso:    { value: 0.55 },
@@ -1049,6 +1054,13 @@ const PRISM_FACETS = 3;
 const PRISM_SPREAD = 0.62;
 
 const GEO_VOL_CONE     = new THREE.CylinderGeometry(0, 1, 1, 28, 1, false);
+// Enveloppe d'un faisceau « Beam » (colonne Faisceau du tableau 3D) : un
+// cylindre, le profil évasé étant porté par uR0 dans le shader.
+const GEO_VOL_TUBE     = new THREE.CylinderGeometry(1, 1, 1, 28, 1, false);
+// Beam : rayon à la lentille (m, avant taille/angle) et ouverture (m par m).
+// Réglés sur des vidéos de vraies lyres beam (230 W) : tube plein, à peine évasé.
+const BEAM_TUBE_R0  = 0.24;
+const BEAM_TUBE_DIV = 0.03;
 const GEO_UNIT_CONE_24 = new THREE.CylinderGeometry(0, 1, 1, 24, 1, true);
 const GEO_UNIT_CONE_16 = new THREE.CylinderGeometry(0, 1, 1, 16, 1, true);
 const GEO_UNIT_CONE_10 = new THREE.CylinderGeometry(0, 1, 1, 10, 1, true);
@@ -3071,8 +3083,20 @@ window.updateScene = function(projectors, _anim) {
       const _openF = _zoomF * _angF;
       const _spread = (isWash ? 1.9  : 1.0) * _openF;  // wash + zoom + angle
 
-      const base_r = (0.22 + 2.0 * lvl) * bs * _spread;
+      // Beam : l'enveloppe est un tube de BEAM_TUBE_R0 à la lentille, qui
+      // s'ouvre de BEAM_TUBE_DIV par mètre - ni le niveau ni la portée ne
+      // l'évasent en cône. base_r = moitié de l'enveloppe, comme pour le cône,
+      // pour que tache au sol, gobo et prisme suivent sans autre changement.
+      const isBeamTube = !isWash && !!p.beam_mode;
       const fx2 = fx, fz2 = fz;
+      let base_r, _tubeR0 = 0;
+      if (isBeamTube) {
+        const _tl = Math.hypot(fx2 - lensX, fy - lensY, fz2 - lensZ);
+        _tubeR0 = BEAM_TUBE_R0 * bs * _angF;
+        base_r  = (_tubeR0 + _tl * BEAM_TUBE_DIV * _openF) / 2.0;
+      } else {
+        base_r = (0.22 + 2.0 * lvl) * bs * _spread;
+      }
 
       // Extrémité réelle du rayon (fy), et non le sol ou le plafond selon un
       // booléen : c'est ce qui rend le faisceau continu quand il franchit
@@ -3085,6 +3109,8 @@ window.updateScene = function(projectors, _anim) {
       // rayon en trop coûte des fragments raymarchés au carré.
       orientCone(obj.cVol, lensX, lensY, lensZ, fx2, baseY, fz2, base_r * 2.0);
       const _bu = obj.cVol.material.uniforms;
+      obj.cVol.geometry = isBeamTube ? GEO_VOL_TUBE : GEO_VOL_CONE;
+      _bu.uR0.value = isBeamTube ? Math.min(1.0, _tubeR0 / (base_r * 2.0)) : 0.0;
       _bu.uColor.value.copy(_colBuf);
       // Un wash est une nappe large sans cœur défini ; une lyre est un
       // faisceau serré avec un cœur très chaud. Le zoom resserre le profil
@@ -3101,6 +3127,9 @@ window.updateScene = function(projectors, _anim) {
       // rejoignent plus au sol. Le zoom garde son dosage d'origine.
       _bu.uSharp.value = (isWash ? 1.35 : 4.40) / Math.max(0.35, _zoomF);
       _bu.uCore.value  = isWash ? 0.35 : 2.20;
+      // Beam : profil plus plein - le tube est lumineux sur toute sa largeur,
+      // et non un fil brillant au centre d'un cône.
+      if (isBeamTube) { _bu.uSharp.value = 1.4; _bu.uCore.value = 0.6; }
       _bu.uEndFade.value = bf.endFade;
       // beamGain = réglage global ; p.beam_gain = dosage par projecteur,
       // réglé dans le tableau de l'onglet Plan.
@@ -3503,6 +3532,9 @@ function _orientPrism(obj, t) {
     // taches lisses. uGoboRot est repris tel quel, rotation continue comprise,
     // pour que les trois images tournent ensemble.
     if (_cu) {
+      // Beam : les copies du prisme sont des tubes elles aussi.
+      pm0[k].geometry      = obj.cVol.geometry;
+      _pu.uR0.value        = _cu.uR0.value;
       _pu.uSharp.value     = _cu.uSharp.value;
       _pu.uCore.value      = _cu.uCore.value;
       _pu.uGoboTex.value   = _cu.uGoboTex.value;

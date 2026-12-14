@@ -1393,6 +1393,63 @@ class _Bridge(QObject):
             _diag_note(f"capture non enregistrée : {e}")
 
 
+class _P3Toggle(QPushButton):
+    """Cellule à deux états du tableau 3D (Spot / Beam).
+
+    Même API que `_P3Cell` - `valueChanged`, `setValue`, `set_accent`,
+    `set_row_selected` - pour que le tableau la manipule comme les autres.
+    `setValue` n'émet jamais : seul le clic de l'utilisateur le fait.
+    """
+    valueChanged = Signal(object)
+
+    def __init__(self, width=56, height=24, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(width, height)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._val = 0
+        self._accent = "#00d4ff"
+        self._row_sel = False
+        self.clicked.connect(self._flip)
+        self._restyle()
+
+    def _flip(self):
+        self._val = 0 if self._val else 1
+        self._restyle()
+        self.valueChanged.emit(self._val)
+
+    def setValue(self, v):
+        v = 1 if float(v or 0) >= 0.5 else 0
+        if v != self._val:
+            self._val = v
+            self._restyle()
+
+    def value(self):
+        return self._val
+
+    def set_accent(self, c):
+        if c != self._accent:
+            self._accent = c
+            self._restyle()
+
+    def set_row_selected(self, on: bool):
+        on = bool(on)
+        if on != self._row_sel:
+            self._row_sel = on
+            self._restyle()
+
+    def _restyle(self):
+        beam = bool(self._val)
+        self.setText(tr("p3w_shape_beam") if beam else tr("p3w_shape_cone"))
+        bd = "#00d4ff" if self._row_sel else ("#2a2a3a" if not beam else self._accent)
+        self.setStyleSheet(
+            "QPushButton{border:1px solid %s;border-radius:4px;font-size:10px;"
+            "font-weight:%s;color:%s;background:%s;padding:0;}"
+            % (bd, "700" if beam else "400",
+               "#ffffff" if beam else "#778",
+               "#1c2a3a" if beam else "#121218"))
+
+
 class _P3Cell(_NumCell):
     """Cellule chiffrée du tableau 3D - celle de l'éditeur d'effets.
 
@@ -2044,7 +2101,7 @@ class Plan3DWebWindow(QMainWindow):
     # taille ses cellules dessus pour tomber à l'aplomb des colonnes X / Z / H.
     # En la lisant sur le tableau déjà construit, elle dépendait de l'ordre des
     # appels - et prenait 100 px, la largeur par défaut, partout ailleurs.
-    _MINI_CW = (78, 44, 44, 44, 44, 44, 44, 48, 48, 48)
+    _MINI_CW = (78, 44, 44, 44, 44, 44, 44, 48, 48, 48, 60)
 
     def _build_placement_tab(self) -> QWidget:
         w = QWidget()
@@ -2057,12 +2114,13 @@ class Plan3DWebWindow(QMainWindow):
         # Tableau complet : position, orientation ET puissance de faisceau.
         # Tout se règle ici, ligne par ligne, sans passer par le jog pad qui ne
         # traite qu'un projecteur à la fois.
-        self._mini_tbl = QTableWidget(0, 10)
+        self._mini_tbl = QTableWidget(0, 11)
         # X/Z/H/RX/RY/RZ restent tels quels : ce sont des symboles d'axes, pas
         # des mots - les traduire ne ferait que les rendre méconnaissables.
         self._mini_tbl.setHorizontalHeaderLabels(
             [tr("p3w_col_fixture"), 'X', 'Z', 'H', 'RX', 'RY', 'RZ',
-             tr("p3w_col_beam"), tr("p3w_col_angle"), tr("p3w_col_size")])
+             tr("p3w_col_beam"), tr("p3w_col_angle"), tr("p3w_col_size"),
+             tr("p3w_col_shape")])
         self._mini_tbl.setStyleSheet(self._MINI_TBL)
         self._mini_tbl.verticalHeader().setVisible(False)
         self._mini_tbl.setSelectionMode(QAbstractItemView.NoSelection)
@@ -2078,7 +2136,7 @@ class Plan3DWebWindow(QMainWindow):
                 tr("p3w_tip_fixture"), tr("p3w_tip_x"), tr("p3w_tip_z"),
                 tr("p3w_tip_h"), tr("p3w_tip_rx"), tr("p3w_tip_ry"),
                 tr("p3w_tip_rz"), tr("p3w_tip_beam"), tr("p3w_tip_angle"),
-                tr("p3w_tip_size"))):
+                tr("p3w_tip_size"), tr("p3w_tip_shape"))):
             _h = self._mini_tbl.horizontalHeaderItem(_c)
             if _h is not None:
                 _h.setToolTip(_tip)
@@ -2272,6 +2330,7 @@ class Plan3DWebWindow(QMainWindow):
                 p.beam_gain = 100.0
                 p.beam_angle = 100.0
                 p.fixture_scale = 100.0
+                p.beam_mode = 0
         self._populate_mini(projs)
         self.refresh(projs)
         self._save_patch()
@@ -2290,6 +2349,7 @@ class Plan3DWebWindow(QMainWindow):
             7: 'beam_gain',       # pourcentage : 100 = rendu d'origine
             8: 'beam_angle',      # pourcentage : 100 = rendu d'origine
             9: 'fixture_scale',   # pourcentage : 100 = modèle d'origine
+            10: 'beam_mode',      # 0 = cône (spot), 1 = beam (tube)
         }
         attr = attr_map.get(col)
         if attr is None:
@@ -2553,6 +2613,20 @@ class Plan3DWebWindow(QMainWindow):
                 sp.blockSignals(True)
                 sp.setValue(val)
                 sp.blockSignals(False)
+
+            # Colonne « Faisceau » : un bouton Spot / Beam, pas une jauge -
+            # c'est un choix, pas une grandeur. Il passe par le même chemin
+            # que les cellules chiffrées (`_mini_spin_changed`) : sélection
+            # multiple, barres, Ctrl+Z et sauvegarde sont ainsi gérés pareil.
+            tg = self._mini_tbl.cellWidget(row, 10)
+            if tg is None:
+                tg = _P3Toggle(width=self._mini_tbl.columnWidth(10) - 4,
+                               height=self._CELL_H)
+                tg.valueChanged.connect(
+                    lambda v, r=row: self._mini_spin_changed(r, 10, v))
+                self._mini_tbl.setCellWidget(row, 10, tg)
+            tg.set_accent(_accent)
+            tg.setValue(1 if getattr(p, 'beam_mode', 0) else 0)
 
             self._mini_tbl.setRowHeight(row, self._CELL_H + 4)
 
@@ -2906,7 +2980,7 @@ class Plan3DWebWindow(QMainWindow):
 
     _TBL_COL = {'pos_3d_x': 1, 'pos_3d_z': 2, 'fixture_height': 3,
                 'rot3d_x': 4, 'body_rotation': 5, 'rot3d_z': 6, 'beam_gain': 7,
-                'beam_angle': 8, 'fixture_scale': 9}
+                'beam_angle': 8, 'fixture_scale': 9, 'beam_mode': 10}
     _TBL_CM  = ('pos_3d_x', 'pos_3d_z', 'fixture_height')
 
     def _tbl_sync(self, row, attr, value):
@@ -3978,6 +4052,7 @@ class Plan3DWebWindow(QMainWindow):
                 # l'ouverture, pour la même raison : un facteur nul escamote
                 # l'appareil sans moyen de le récupérer depuis la 3D.
                 'fixture_scale':  max(0.1, float(getattr(p, 'fixture_scale', 100.0) or 100.0) / 100.0),
+                'beam_mode':      1 if getattr(p, 'beam_mode', 0) else 0,
                 'rot3d_z':        getattr(p, 'rot3d_z', 0.0),
                 # Barre LED à Tilt MOTORISÉ (retour Hypno Mat, 20/11/2026 :
                 # « les barres LED ne bougent toujours pas sur la 3D ») :
