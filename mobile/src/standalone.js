@@ -406,8 +406,24 @@
       if (f.tilt != null && s.tilt != null) s.tilt = Math.trunc(mix(f.tilt, s.tilt));
     });
   }
+  // Canaux avancés (prisme, zoom, focus…) portés par la mémoire allumée : celle
+  // qui éclaire le projecteur d'abord, sinon la plus haute. La fixture garde le
+  // réglage fait à la main : il revient quand la mémoire s'éteint (une machine à
+  // fumée ne reste donc pas ouverte). Mémoire d'avant cette version : pas
+  // d'`extras`, elle ne touche à rien.
+  function syncMemExtras(mems) {
+    projectors.forEach((p, i) => {
+      const st = (x) => (x.mem.projectors || [])[i] || {};
+      const w = mems.find((x) => st(x).extras && st(x).level > 0) || mems.find((x) => st(x).extras);
+      const src = w ? st(w).extras : null;
+      if (src === p.memExtras) return;
+      p.memExtras = src;
+      p.channel_extras = src ? { ...src } : (show.fixtures[i].channel_extras || {});
+    });
+  }
   function baseStates() {
     const mems = activeMems();
+    syncMemExtras(mems);
     return { mems, states: projectors.map((p, i) => fixtureState(p, i, mems)) };
   }
   function output() {
@@ -716,7 +732,7 @@
         const s = states[i], o = p.override || {};
         return { color: s.color, level: s.muted ? 0 : s.level, strobe: s.strobe || 0,
                  pan: Engine.isLyre(p) ? p.pos[0] : null, tilt: Engine.isLyre(p) ? p.pos[1] : null,
-                 gobo: p.gobo || 0, cw: o.color_wheel };
+                 gobo: p.gobo || 0, cw: o.color_wheel, extras: { ...(p.channel_extras || {}) } };
       }),
       effect: currentEffect(),
       qfx: { ...play.qfx },
@@ -980,8 +996,9 @@
           const p = projectors[i], f = show.fixtures[i];
           if (!p || !f) return;
           const ex = f.channel_extras = f.channel_extras || {};
-          if (v) ex[n] = v; else { delete ex[n]; delete ex[String(n)]; }
-          p.channel_extras = ex;
+          // Mémoire allumée : `p` porte SA copie, le geste vaut pour les deux.
+          if (!p.memExtras) p.channel_extras = ex;
+          [ex, p.channel_extras].forEach((d) => { if (v) d[n] = v; else delete d[n]; });
         });
         save("mystrow.solo.show", show);
         break;

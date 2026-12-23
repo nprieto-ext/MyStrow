@@ -163,6 +163,30 @@ def get_audio_devices() -> list:
     return devices
 
 
+def _open_loopback(pa, idx: int, info: dict, sr: int, chunk_size: int):
+    """Ouvre un loopback WASAPI. Retourne (flux, nombre de canaux).
+
+    Nombre de canaux NATIF d'abord : WASAPI partage ne convertit pas, donc
+    demander 2 canaux a une sortie 5.1 / 7.1 peut etre refuse (client Sound
+    Blaster AE-5 Plus du 22/12/2026, Musical IA sans son). 2 puis 1 en repli.
+    """
+    natif = max(1, int(info.get('maxInputChannels', 2) or 2))
+    essais = [natif] + [c for c in (2, 1) if c < natif]
+    erreur = None
+    for ch in essais:
+        try:
+            return pa.open(
+                format=_pyaudio_w.paFloat32,
+                channels=ch, rate=sr,
+                frames_per_buffer=chunk_size,
+                input=True,
+                input_device_index=idx,
+            ), ch
+        except Exception as e:
+            erreur = e
+    raise erreur
+
+
 class _PyAudioLoopbackStream:
     """
     Wrapper pyaudiowpatch en mode BLOCKING + thread Python.
@@ -292,8 +316,8 @@ class _PyAudioLoopbackStream:
                 self._update_bands(mono)
             else:
                 s       = _st.unpack(f'{n}f', raw_bytes)
-                ms      = ([(s[i] + s[i+1]) * 0.5 for i in range(0, n - 1, 2)]
-                           if ch == 2 else list(s))
+                ms      = ([(s[i] + s[i+1]) * 0.5 for i in range(0, n - ch + 1, ch)]
+                           if ch >= 2 else list(s))
                 raw_rms = (sum(x * x for x in ms) / len(ms)) ** 0.5 if ms else 0.0
                 rms     = raw_rms * 3.0 if raw_rms > 0.0003 else 0.0
 
@@ -730,7 +754,6 @@ class LiveAudioEngine(QObject):
         # ── Sonder chaque device (timeout 200 ms pour détecter les -9999) ─
         for dev_info in loopback_devices:
             sr   = int(dev_info.get('defaultSampleRate', 48000))
-            ch   = min(2, max(1, dev_info.get('maxInputChannels', 2)))
             idx  = dev_info['index']
             name = dev_info.get('name', 'inconnu')
             chunk_size = int(sr * 0.05)
@@ -738,13 +761,7 @@ class LiveAudioEngine(QObject):
             self._log_audio(f"sonde [{idx}] {name}")
 
             try:
-                pa_stream = p.open(
-                    format=_pyaudio_w.paFloat32,
-                    channels=ch, rate=sr,
-                    frames_per_buffer=chunk_size,
-                    input=True,
-                    input_device_index=idx,
-                )
+                pa_stream, ch = _open_loopback(p, idx, dev_info, sr, chunk_size)
             except Exception as e:
                 self._log_audio(f"  p.open() échoué: {type(e).__name__}: {e}")
                 continue
@@ -950,16 +967,10 @@ class LiveAudioEngine(QObject):
                 if loopback_idx is not None:
                     lb_info    = pa.get_device_info_by_index(loopback_idx)
                     sr         = int(lb_info.get('defaultSampleRate', 48000))
-                    ch         = max(1, min(2, int(lb_info.get('maxInputChannels', 2))))
                     chunk_size = int(sr * 0.05)
                     try:
-                        pa_stream = pa.open(
-                            format=_pyaudio_w.paFloat32,
-                            channels=ch, rate=sr,
-                            frames_per_buffer=chunk_size,
-                            input=True,
-                            input_device_index=loopback_idx,
-                        )
+                        pa_stream, ch = _open_loopback(
+                            pa, loopback_idx, lb_info, sr, chunk_size)
                     except Exception as oe:
                         print(f"LiveAudio: p.open loopback erreur ({oe})")
                         pa.terminate()

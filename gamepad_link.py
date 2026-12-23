@@ -31,11 +31,11 @@ DEUX PIEGES QUI ONT DICTE LE CODE
 import math
 import time
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QSize
 from PySide6.QtGui import QCursor, QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
-    QProgressBar, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 from PySide6.QtCore import Qt
 
@@ -479,7 +479,17 @@ class GamepadDialog(QDialog):
         # Pas de `setDocumentMode` : il ecrase la bordure et le soulignement de
         # l'onglet actif, et les deux onglets deviennent alors indiscernables.
         onglets = QTabWidget()
-        racine.addWidget(onglets, 1)
+        # Defilement : sans lui la fenetre exigeait 826 px de haut, et sur un
+        # portable « Enregistrer » sortait de l'ecran (client du 22/12/2026,
+        # « il n'y a pas de bouton de validation »).
+        defil = QScrollArea()
+        defil.setWidgetResizable(True)
+        defil.setFrameShape(QFrame.NoFrame)
+        defil.setWidget(onglets)
+        # Sans ca, QScrollArea peint le fond clair du systeme.
+        defil.viewport().setAutoFillBackground(False)
+        onglets.setAutoFillBackground(False)
+        racine.addWidget(defil, 1)
 
         # « Boutons » EN PREMIER : c'est l'onglet qu'on ouvre pour preparer un
         # show (assigner ses memoires), alors que les reglages de stick se font
@@ -595,6 +605,17 @@ class GamepadDialog(QDialog):
         bas.addWidget(ok)
         racine.addLayout(bas)
 
+        # Les reglages de stick agissent TOUT DE SUITE : on regle en regardant
+        # les lyres. « Annuler » remet ceux d'avant (voir `reject`).
+        self._avant = link.to_config()
+        self._valide = False
+        self._zm.valueChanged.connect(self._appliquer_sticks)
+        self._sweep.valueChanged.connect(self._appliquer_sticks)
+        self._cible.currentIndexChanged.connect(self._appliquer_sticks)
+        self._inv_pan.toggled.connect(self._appliquer_sticks)
+        self._inv_tilt.toggled.connect(self._appliquer_sticks)
+        self._actif.toggled.connect(self._appliquer_sticks)
+
         link.client.connection_changed.connect(self._maj_etat)
         link.client.avertissement.connect(self._maj_alerte)
         link.client.axes_changed.connect(self._maj_apercu)
@@ -613,6 +634,13 @@ class GamepadDialog(QDialog):
         # aucune lyre tant que `enabled` est faux, donc c'est sans risque.
         self._client_demarre_ici = not link.client.is_connected()
         link.client.start()
+
+        ecran = self.screen()
+        if ecran is not None:
+            dispo = ecran.availableGeometry()
+            voulu = self.sizeHint().expandedTo(QSize(900, 860))
+            self.resize(min(voulu.width(), dispo.width() - 40),
+                        min(voulu.height(), dispo.height() - 60))
 
     # ── onglet boutons ──────────────────────────────────────────────────────
 
@@ -798,13 +826,30 @@ class GamepadDialog(QDialog):
 
     # ── validation ──────────────────────────────────────────────────────────
 
-    def _enregistrer(self):
+    def _appliquer_sticks(self, *_):
         self._link.zone_morte  = self._zm.value() / 100.0
         self._link.balayage_s  = self._sweep.value()
         self._link.invert_pan  = self._inv_pan.isChecked()
         self._link.invert_tilt = self._inv_tilt.isChecked()
         self._link.cible       = self._cible.currentData()
         self._link.enabled     = self._actif.isChecked()
+
+    def closeEvent(self, event):
+        # La croix GARDE les reglages : elle les jetait en silence. Seuls
+        # « Annuler » et Echap reviennent en arriere.
+        if not self._valide:
+            self._enregistrer()
+        event.accept()
+
+    def reject(self):
+        if not self._valide:
+            self._link.from_config(self._avant)
+            self._link.apply()
+        super().reject()
+
+    def _enregistrer(self):
+        self._valide = True
+        self._appliquer_sticks()
         self._link.boutons_enabled = self._btn_actifs.isChecked()
         self._link.pages       = self._manette.pages()
         self._link.apply()
