@@ -106,7 +106,7 @@ def python_effect_frame(effect, t):
     fake = types.SimpleNamespace(
         projectors=projs, effect_speed=100, effect_t0=0.0, position_presets=[],
         effect_saved_colors={id(p): MainWindow._effect_state_tuple(p) for p in projs},
-        _effect_clock=t, _effect_clock_ts=1000.0,
+        _effect_clock=t, _effect_clock_ts=1000.0, _fx_pantilt=MainWindow._fx_pantilt,
         _update_color_wheel=lambda p, c: None)
     real = time.monotonic
     time.monotonic = lambda: 1000.0          # dt = 0 : l'horloge de phase reste à t

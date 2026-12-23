@@ -84,7 +84,7 @@ def pc_frame(batch, effect):
         eff = types.SimpleNamespace(
             projectors=projs, effect_speed=100, effect_t0=0.0, position_presets=[],
             effect_saved_colors={id(p): MainWindow._effect_state_tuple(p) for p in projs},
-            _effect_clock=PHASE_T, _effect_clock_ts=1000.0, _GENERIC_WHEEL_SLOTS=MainWindow._GENERIC_WHEEL_SLOTS)
+            _effect_clock=PHASE_T, _effect_clock_ts=1000.0, _fx_pantilt=MainWindow._fx_pantilt, _GENERIC_WHEEL_SLOTS=MainWindow._GENERIC_WHEEL_SLOTS)
         eff._update_color_wheel = lambda p, col: MainWindow._update_color_wheel(eff, p, col)
         real = time.monotonic
         time.monotonic = lambda: 1000.0
