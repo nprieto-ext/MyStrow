@@ -6586,6 +6586,10 @@ class MainWindow(QMainWindow):
         about_menu.addAction(tr("mw_menu_tutorials"), self._open_tutorials)
         about_menu.addAction(tr("mw_menu_manual"), lambda: self._open_site_page("aide"))
         about_menu.addAction(tr("mw_menu_hardware"), self.show_gear)
+        import story_mystrow
+        if story_mystrow.en_saison():
+            about_menu.addAction("🎁  " + tr("story_intro_titre", annee=story_mystrow.ANNEE),
+                                 lambda: story_mystrow.ouvrir(self))
 
         # ── Bloc « Mon compte » ───────────────────────────────────────
         about_menu.addSeparator()

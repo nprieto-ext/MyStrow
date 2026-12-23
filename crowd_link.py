@@ -458,6 +458,8 @@ class CrowdLink(QObject):
     def actif(self) -> bool:
         return self._actif
 
+    telephones = 0                   # connectés en ce moment (dernier compte reçu)
+
     # ── Zones = fixtures « MyStrow Light » du patch ────────────────────────────
     def fixtures_up(self) -> list:
         return [p for p in (getattr(self.window, "projectors", []) or []) if est_mystrow_up(p)]
@@ -736,6 +738,7 @@ class CrowdLink(QObject):
             self.ouvrir_qr()
 
     def _sur_compte(self, n: int, cap: int):
+        self.telephones = n          # lu par annee_stats
         # Pas une ligne par téléphone : le premier, puis chaque dizaine, puis « complet ».
         if n > self._n_journal and (n == 1 or n % 10 == 0 or n >= cap):
             texte = tr("up_complet", n=n, cap=cap) if n >= cap else tr("up_connectes", n=n)

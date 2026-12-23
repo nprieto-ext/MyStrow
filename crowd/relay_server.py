@@ -239,6 +239,27 @@ async def stats(request):
                              headers={"Cache-Control": "no-store"})
 
 
+async def mes_sessions(request):
+    """Sessions du compte qui demande (ticket signé), pour la story de fin d'année :
+    {"sessions", "pic"}. Jamais les données d'un autre compte. Les sessions sans
+    aucun téléphone (essais, QR juste affiché) ne comptent pas."""
+    t = lire_ticket(request.headers.get("X-Ticket", ""))
+    if not t or not t.get("uid"):
+        return web.Response(status=403, text="interdit")
+    try:
+        debut, fin = float(request.query.get("debut", 0)), float(request.query.get("fin", 4e9))
+    except ValueError:
+        return web.Response(status=400, text="dates")
+    uid = str(t["uid"]).removeprefix("uid:")
+    lignes = await asyncio.to_thread(lire_historique, 1_000_000)
+    lignes += [s.resume() for s in SESSIONS.values()]
+    pics = [int(l.get("pic") or 0) for l in lignes
+            if l.get("uid") == uid and debut <= float(l.get("debut") or 0) < fin
+            and int(l.get("pic") or 0) > 0]
+    return web.json_response({"sessions": len(pics), "pic": max(pics, default=0)},
+                             headers={"Cache-Control": "no-store"})
+
+
 async def seq_bande(request):
     """Bande de couleurs d'un titre (show préparé), déjà gzippée.
 
@@ -524,6 +545,7 @@ def make_app() -> web.Application:
     app.router.add_get("/seq/{sid}/{cle}", seq_bande)
     app.router.add_get("/health", sante)
     app.router.add_get("/stats", stats)
+    app.router.add_get("/mes-sessions", mes_sessions)
     app.cleanup_ctx.append(menage)
     return app
 

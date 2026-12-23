@@ -873,6 +873,13 @@ def main():
     splash.close()
     window.showMaximized()
 
+    # « Ton année MyStrow » : relevé local, jamais envoyé (cf. annee_stats)
+    import annee_stats
+    window._annee_stats = annee_stats.demarrer(window, app)
+    # Story de fin d'année : une seule fois par compte, jamais pendant un média
+    import story_mystrow
+    QTimer.singleShot(2500, lambda: story_mystrow.ouvrir(window, auto=True))
+
     # Afficher le dialogue d'avertissement licence si necessaire
     # (apres que la fenetre soit visible)
     QTimer.singleShot(500, window.show_license_warning_if_needed)

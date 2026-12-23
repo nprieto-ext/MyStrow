@@ -692,6 +692,7 @@ def _verify_firebase_account(machine_id: str, account: dict) -> LicenseResult:
         account["cached_plan"] = doc.get("plan", "trial")
         account["cached_auto_renew"] = auto_renew
         account["cached_expiry_utc"] = doc.get("expiry_utc", now)
+        account["cached_created_utc"] = doc.get("created_utc") or 0   # « Avec MyStrow depuis »
         bx = str(doc.get("boitier_usb_id") or "").upper()
         if bx and bx not in account.get("boitiers_usb", []):
             account["boitiers_usb"] = (list(account.get("boitiers_usb", [])) + [bx])[-10:]
@@ -908,6 +909,7 @@ def _finish_login(auth: dict, email: str, machine_id: str) -> tuple[bool, str]:
         "cached_plan": plan,
         "cached_auto_renew": auto_renew,
         "cached_expiry_utc": expiry_utc,
+        "cached_created_utc": doc.get("created_utc") or 0,
     }
     saved = _save_account(machine_id, account_data)
     print(f"[LOGIN] _save_account → {saved}  (CRYPTO_AVAILABLE={CRYPTO_AVAILABLE})")
