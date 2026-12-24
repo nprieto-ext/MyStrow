@@ -44,6 +44,10 @@ _CONTROLLER_SUBMIT_URL = (
 )
 
 # Cloud Function qui reçoit les demandes / erreurs de l'assistant (avec accord)
+_FIXTURE_REQUEST_URL = (
+    f"https://us-central1-{FIREBASE_PROJECT_ID}.cloudfunctions.net/fixture_request"
+)
+
 _ASSISTANT_REPORT_URL = (
     f"https://us-central1-{FIREBASE_PROJECT_ID}.cloudfunctions.net/assistant_report"
 )
@@ -903,6 +907,31 @@ def send_assistant_report(payload: dict, id_token: str) -> dict:
     if not result.get("ok"):
         raise Exception(result.get("error", "refusé"))
     return result
+
+
+def send_fixture_request(payload: dict, id_token: str) -> str:
+    """Envoie une demande de fixture (Cloud Function fixture_request).
+    Retourne "" si elle est partie, sinon le code d'erreur du serveur."""
+    req = urllib.request.Request(
+        _FIXTURE_REQUEST_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {id_token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90, context=_SSL_CTX) as resp:
+            result = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            result = json.loads(e.read().decode())
+        except Exception:
+            result = {}
+        return str(result.get("error") or f"http_{e.code}")
+    except (urllib.error.URLError, OSError) as e:
+        print(f"[FIXTURE] {e}")
+        return "network"
+    return "" if result.get("ok") else str(result.get("error") or "refus")
 
 
 def fetch_controller_profiles(id_token: str = None) -> list:

@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from pathlib import Path
 
 try:
     import numpy as _np
@@ -16,7 +17,7 @@ try:
 except ImportError:
     HAS_NP = False
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 
 from audio_ai import AudioColorAI
@@ -52,6 +53,37 @@ def ensure_sounddevice():
         _SD_ERR = f"{type(e).__name__}: {e}"
         print(f"[LiveAudio] sounddevice indisponible : {_SD_ERR}")
     return HAS_SD
+
+
+_PRELOAD_TEMOIN = Path.home() / '.mystrow_audio_preload'
+
+
+def preload_sounddevice():
+    """Charge sounddevice en arrière-plan : ~2 s de moins au premier LIVE.
+
+    Pa_Initialize peut tuer le process (cf. plus haut), donc jamais d'office :
+    l'appelant ne le demande que si un pad IA est sur la grille. Un fichier
+    témoin compte les chargements jamais terminés ; au 2e, on renonce et le
+    chargement redevient « à la demande ». (2 et non 1 : quitter l'application
+    pendant ces 2 s laisse aussi le témoin.)
+    """
+    if HAS_SD:
+        return
+    try:
+        echecs = int(_PRELOAD_TEMOIN.read_text() or 0) if _PRELOAD_TEMOIN.exists() else 0
+        if echecs >= 2:
+            return
+        _PRELOAD_TEMOIN.write_text(str(echecs + 1))
+    except (OSError, ValueError):
+        return      # sans témoin, pas de garde-fou : on ne tente pas
+
+    def _charger():
+        ensure_sounddevice()
+        try:
+            _PRELOAD_TEMOIN.unlink()
+        except OSError:
+            pass
+    threading.Thread(target=_charger, daemon=True, name='AudioPreload').start()
 
 # pyaudiowpatch - WASAPI loopback natif sur Windows (Spotify, YouTube, etc.)
 try:
@@ -1673,6 +1705,7 @@ class SoftwareDetector(QObject):
     """
 
     software_changed = Signal(str, str)  # (display_name, source_key)
+    _scanned         = Signal(str, str)  # résultat du thread → thread Qt
 
     # (mot-clé dans le nom de l'exe, nom affiché, clé source LiveModePanel, priorité)
     # Tous mappés sur loopback : capture l'audio en sortie sans config requise.
@@ -1694,6 +1727,9 @@ class SoftwareDetector(QObject):
         super().__init__(parent)
         self._current_name   = ""
         self._current_src    = ""
+        self._busy           = False
+        self._first          = True
+        self._scanned.connect(self._on_scanned, Qt.QueuedConnection)
         self._timer          = QTimer(self)
         self._timer.timeout.connect(self._poll)
         self._timer.start(2000)
@@ -1708,7 +1744,34 @@ class SoftwareDetector(QObject):
         return self._current_src
 
     def _poll(self):
-        name, src = self._scan()
+        """Lance un relevé dans un thread.
+
+        `tasklist` prend 0,8 à 1,8 s : appelé dans le thread Qt, il figeait
+        l'interface ET l'envoi DMX toutes les 2 s pendant tout le LIVE, et
+        retardait d'autant son lancement (mesuré le 23/12/2026).
+        """
+        if self._busy or sys.platform != "win32":
+            return
+        self._busy = True
+
+        def _releve():
+            res = self._scan()
+            try:
+                self._scanned.emit(*res)
+            except RuntimeError:
+                pass        # application en cours de fermeture
+        threading.Thread(target=_releve, daemon=True, name='TasklistScan').start()
+
+    def _on_scanned(self, name, src):
+        self._busy = False
+        if not self._timer.isActive():
+            return          # LIVE quitté pendant le relevé
+        if self._first:
+            # Logiciel déjà ouvert au 1er relevé : on n'écrase pas la source
+            # choisie par l'utilisateur (comportement d'origine).
+            self._first = False
+            self._current_name, self._current_src = name, src
+            return
         if (name, src) != (self._current_name, self._current_src):
             self._current_name = name
             self._current_src  = src

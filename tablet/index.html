@@ -774,13 +774,17 @@ function applyBankPages(count,index){
 }
 
 // ── Events pads ──────────────────────────────────────────────────────────────
-function padPress(el){ el.classList.add('press'); sendEvent({type:'pad',row:+el.dataset.r,col:+el.dataset.c}); }
-function padRelease(el){ el.classList.remove('press'); }
+function padPress(el){ el.classList.add('press'); el._evt=sendEvent({type:'pad',row:+el.dataset.r,col:+el.dataset.c}); }
+function padRelease(el){ if(!el.classList.contains('press'))return; el.classList.remove('press');
+  // Après la réponse de l'appui : sur un tap bref, le relâché arriverait avant lui.
+  Promise.resolve(el._evt).then(()=>sendEvent({type:'padup',row:+el.dataset.r,col:+el.dataset.c})); }
 Object.values(padEls).forEach(el=>{
   el.addEventListener('touchstart',e=>{e.preventDefault();padPress(el);},{passive:false});
   el.addEventListener('touchend',e=>{e.preventDefault();padRelease(el);},{passive:false});
+  el.addEventListener('touchcancel',()=>padRelease(el));
   el.addEventListener('mousedown',()=>padPress(el));
   el.addEventListener('mouseup',()=>padRelease(el));
+  el.addEventListener('mouseleave',()=>padRelease(el));
 });
 
 // ── Events effets ────────────────────────────────────────────────────────────

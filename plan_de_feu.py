@@ -5223,6 +5223,7 @@ class PlanDeFeu(QFrame):
         self.selected_lamps = set()           # set of (group, local_idx)
         self.selected_lamps_ordered = []      # même contenu, en ordre de sélection
         self.sym_mode = False                 # symétrie Pan active
+        self.strobe_affiche = False
         self._htp_overrides = None    # dict {id(proj): (level, QColor)} ou None
         # Solo FLASH KILL : groupes EPARGNES (set) pendant la coupure, None hors
         # solo. Purement de l'AFFICHAGE - la coupure reelle est une porte par
@@ -5761,7 +5762,8 @@ class PlanDeFeu(QFrame):
         self.canvas.update()
 
     def _timer_tick(self):
-        has_strobe = any(displayed_strobe_speed(p) > 0 for p in self.projectors)
+        has_strobe = (self.strobe_affiche      # pad STROBE de la colonne SUPER
+                      or any(displayed_strobe_speed(p) > 0 for p in self.projectors))
         # Effet rapide en cours : 25 positions/s au lieu de 10. À 10 Hz une lyre
         # reçoit un escalier de consignes, freine/réaccélère à chaque marche et
         # ne suit plus dès qu'on monte la vitesse.

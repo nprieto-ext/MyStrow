@@ -239,6 +239,7 @@ from core import (
     live_gobo_reference, live_gobo_dmx,
 )
 from i18n import get_language, set_language, tr, tr_name
+from super_column import SUPER_GROUPS, SuperColumnMixin, normalize_super_pads
 from projector import Projector
 from artnet_dmx import ArtNetDMX, DMX_PROFILES, CHANNEL_TYPES, profile_for_mode, profile_name, profile_display_text
 from audio_ai import AudioColorAI
@@ -1124,7 +1125,7 @@ _AKAI_SLOT_OPTIONS = (
     + [f"MEM {i}" for i in range(1, _MEM_COL_MAX + 1)]
     + [f"FX {i}"  for i in range(1, _FX_COL_MAX + 1)]
     + [f"POS {i}" for i in range(1, _POS_COL_MAX + 1)]
-    + ["PLAY", "SANS SLOT", "VIDEO", "VFX"]
+    + ["PLAY", "SANS SLOT", "VIDEO", "VFX", "SUPER"]
 )
 
 
@@ -1145,6 +1146,8 @@ def _fader_label_text(label: str) -> str:
         return "PLAY"
     if label == "VIDEO":
         return "VID"
+    if label == "SUPER":
+        return "SUP"
     if label.startswith("MEM "):
         try:
             return f"M{int(label.split()[1]):02d}"
@@ -1164,6 +1167,8 @@ def _fader_label_tooltip(slot: dict) -> str:
         return tr("vfx_column_tooltip")
     if slot.get("type") == "vfx":
         return tr("vfx_col_tooltip")
+    if slot.get("type") == "super":
+        return tr("sup_col_tooltip")
     return ""
 
 # Colonne PLAY : rôle de chaque pad (haut → bas) = (action, glyphe, couleur).
@@ -2052,6 +2057,8 @@ class _SlotPickerPopup(QFrame):
         # qui est pourtant le chemin normal (clic sur l'étiquette du fader).
         self._add_section(tr("mwy_003"), ["PLAY", "SANS SLOT", "VIDEO", "VFX"],
                           "#2f8f57", current, cols=4, btn_w=78)
+        # Colonne SUPER : blackout, plein feu, strobe, modes IA (super_column.py)
+        self._add_section(tr("sup_section"), ["SUPER"], "#a03030", current, cols=4, btn_w=78)
 
         self._inner_lay.addStretch()
 
@@ -2683,6 +2690,8 @@ class AkaiLayoutEditorDialog(QDialog):
             return "#2255ee"
         if option in ("PLAY", "SANS SLOT"):
             return "#3fbf6a"
+        if option == "SUPER":
+            return "#ff5555"
         return self._EMPTY_COLOR
 
     def _on_col_changed(self, col, option):
@@ -2796,6 +2805,8 @@ class AkaiLayoutEditorDialog(QDialog):
             return "VFX"
         if slot.get("type") == "video":
             return "VIDEO"
+        if slot.get("type") == "super":
+            return "SUPER"
         return slot.get("group", slot.get("label", "A"))
 
     # ── Résultat ─────────────────────────────────────────────────────────────
@@ -2871,6 +2882,8 @@ class AkaiLayoutEditorDialog(QDialog):
                 slots.append({"type": "vfx", "label": "VFX"})
             elif val == "VIDEO":
                 slots.append({"type": "video", "label": "VIDEO"})
+            elif val == "SUPER":
+                slots.append({"type": "super", "label": "SUPER"})
             else:
                 slots.append({"type": "group", "group": val, "label": val})
         return slots
@@ -5827,7 +5840,7 @@ def _mem_lancer(win, mem_col):
     win._mem_seq[mem_col] = win._mem_seq_n
 
 
-class MainWindow(QMainWindow):
+class MainWindow(SuperColumnMixin, QMainWindow):
     """Fenetre principale de l'application"""
 
     def __init__(self, license_result=None):
@@ -6013,6 +6026,7 @@ class MainWindow(QMainWindow):
         self._tap_bpm        = 0.0             # dernier tempo tapé (0 = jamais)
         # Colonnes VFX : [colonne][ligne] = clé de _VIDEO_FX, ou None (pad vide)
         self.vfx_pads = [None] * 8
+        self._init_super()                     # colonne SUPER (super_column.py)
         self.video_cut       = False           # coupure franche de la sortie
         # Comme `fx_amplitudes`, le dimmer n'est PAS persisté : il repart à 100
         # à chaque lancement. Un show qui rouvrirait avec la vidéo à 0 sans que
@@ -6209,6 +6223,9 @@ class MainWindow(QMainWindow):
         self.seq.live_panel.set_sequences_getter(self._get_live_sequences)
         self.seq.live_panel.settings_applied.connect(self._on_live_settings_applied)
         self.seq.live_panel.ia_mode_changed.connect(self._on_live_ia_mode_changed)
+        # Les pads IA de la colonne SUPER suivent le Live, d'où qu'il soit lancé
+        self.seq.live_btn.toggled.connect(self._refresh_super)
+        self.seq.live_panel.ia_mode_changed.connect(self._refresh_super)
         self.seq.live_panel.blackout_clicked.connect(lambda: self.toggle_blackout())
         self.seq.live_panel.source_changed.connect(self._on_live_source_changed)
         # Détecteur de logiciels DJ/audio (démarré au besoin dans _on_live_toggle)
@@ -7582,6 +7599,7 @@ class MainWindow(QMainWindow):
 
 
         self.color_picker_block = ColorPickerBlock(self.plan_de_feu)
+        self.color_picker_block.color_changed.connect(self._on_picker_color_super)
 
         right = QSplitter(Qt.Vertical)
         right.setHandleWidth(2)
@@ -8160,6 +8178,7 @@ class MainWindow(QMainWindow):
                 _group_colors_cache[slot_letter] = self._group_pad_colors(group_projs)
             return _group_colors_cache[slot_letter]
 
+        self._super_release_holds()   # le relâché d'un bouton détruit n'arrive jamais
         # Clear existing pads
         self.pads.clear()
         while self._pads_grid.count():
@@ -8290,6 +8309,19 @@ class MainWindow(QMainWindow):
                         b.clicked.connect(lambda _, a=action: self._activate_video_pad(a))
                         # Le style dépend de l'effet armé : posé plus bas en un
                         # seul passage par _rebuild_video_pads_style().
+                elif slot["type"] == "super":
+                    # Appui ET relâché : un pad « maintenu » tombe au relâché.
+                    # Texte et style : posés plus bas par _refresh_super().
+                    b = QPushButton()
+                    b.setFixedSize(28, 28)
+                    b.setProperty("color2", None)
+                    b.setProperty("base_color", QColor("#101018"))
+                    b.pressed.connect(lambda sr=r: self._super_press(sr))
+                    b.released.connect(lambda sr=r: self._super_release(sr))
+                    b.setContextMenuPolicy(Qt.CustomContextMenu)
+                    b.customContextMenuRequested.connect(
+                        lambda pos, sr=r, btn=b:
+                            self._show_super_context_menu(pos, sr, btn))
                 else:  # memory
                     mem_col = slot["mem_col"]
                     b = QPushButton()
@@ -8360,6 +8392,12 @@ class MainWindow(QMainWindow):
             self._sync_vfx_fader(c, self._fader_map[c])
         self._style_vfx_pads()
         self._refresh_vfx_leds()
+
+        # Colonnes SUPER : idem, sur la puissance du plein feu
+        for c in self._super_columns():
+            self._sync_super_fader(c)
+        self._refresh_super()
+        self._super_preload_audio()
 
     def _play_columns(self):
         """Indices des colonnes assignées au type 'play'."""
@@ -8436,6 +8474,8 @@ class MainWindow(QMainWindow):
             # à l'utilisateur, pas à un rangement décidé pour lui.
             elif slot.get("type") == "vfx":
                 self._sync_vfx_fader(fader_idx, slot)
+            elif slot.get("type") == "super":
+                self._sync_super_fader(fader_idx, slot)
             # Mettre à jour l'étiquette + tooltip
             if fader_idx < len(self._fader_label_widgets):
                 lbl = self._fader_label_widgets[fader_idx]
@@ -8467,6 +8507,8 @@ class MainWindow(QMainWindow):
                 slot = {"type": "vfx", "label": "VFX"}
             elif value == "VIDEO":
                 slot = {"type": "video", "label": "VIDEO"}
+            elif value == "SUPER":
+                slot = {"type": "super", "label": "SUPER"}
             else:
                 slot = {"type": "group", "group": value, "label": value}
             _apply_slot(value, slot)
@@ -8702,6 +8744,8 @@ class MainWindow(QMainWindow):
             elif stype == "vfx":
                 # Colonne VFX : le fader reflète l'amplitude de l'effet vidéo
                 val = int(self.video_fx_amplitude)
+            elif stype == "super":
+                val = int(self.super_level)
             else:
                 # mémoire / position : surface neutre, on ne pilote rien
                 val = 0
@@ -8762,6 +8806,12 @@ class MainWindow(QMainWindow):
             # La colonne VFX = amplitude de l'effet vidéo : voir _sync_vfx_fader.
             if stype == "vfx":
                 val = self._sync_vfx_fader(i, slot)
+                if ts_on:
+                    _ts.push_fader(i, val)
+                continue
+            # La colonne SUPER = puissance du plein feu, même raison.
+            if stype == "super":
+                val = self._sync_super_fader(i, slot)
                 if ts_on:
                     _ts.push_fader(i, val)
                 continue
@@ -12464,6 +12514,13 @@ class MainWindow(QMainWindow):
             self.set_video_fx_amplitude(value)
             return
 
+        if slot["type"] == "super":
+            # Fader de la colonne SUPER = puissance des pads FULL et STROBE.
+            if index in self.faders:
+                self.faders[index].value = value
+            self.super_level = max(0, min(100, int(value)))
+            return
+
         if slot["type"] == "memory":
             mem_col = slot["mem_col"]
             # S'assurer que le niveau de ce fader est à jour avant le mix
@@ -12671,6 +12728,10 @@ class MainWindow(QMainWindow):
         if stype == "vfx":
             # L'amplitude est globale elle aussi.
             self.set_video_fx_amplitude(value)
+            return True
+
+        if stype == "super":
+            self.super_level = value
             return True
 
         if stype == "fx":
@@ -16578,7 +16639,10 @@ class MainWindow(QMainWindow):
             else:
                 self._flash_begin()
             return
+        self._tap_bpm_press()
 
+    def _tap_bpm_press(self):
+        """Un appui de TAP TEMPO, quelle que soit la fonction du bouton bas-droite."""
         now = time.monotonic()
         # Supprimer les taps trop anciens (> 3 secondes sans tap = reset)
         self._tap_times = [t for t in self._tap_times if now - t < 3.0]
@@ -16750,6 +16814,9 @@ class MainWindow(QMainWindow):
             if stype == "vfx":
                 self._sync_vfx_fader(idx, self._fader_map[idx])
                 continue
+            if stype == "super":
+                self._sync_super_fader(idx)
+                continue
             if idx in self.faders:
                 self.faders[idx].value = 0
                 self.faders[idx].update()
@@ -16758,7 +16825,7 @@ class MainWindow(QMainWindow):
         # MIDI faders à 0
         if MIDI_AVAILABLE and hasattr(self, 'midi_handler') and self.midi_handler.midi_out:
             for idx in range(8):
-                if _stype(idx) in ("play", "fx", "video", "vfx"):
+                if _stype(idx) in ("play", "fx", "video", "vfx", "super"):
                     continue
                 self.midi_handler.midi_out.send_message([0xB0, idx, 0])
 
@@ -16779,6 +16846,8 @@ class MainWindow(QMainWindow):
         # l'image nue, alors que remettre le dimmer ou rétablir une coupure
         # enverrait sans prévenir de la vidéo sur l'écran de la salle.
         self.set_video_fx(None)
+        if hasattr(self, '_super_on'):
+            self._super_all_off()
 
         # Couper tous les effets (y compris empilés)
         if hasattr(self, 'effect_timer'):
@@ -19779,6 +19848,8 @@ class MainWindow(QMainWindow):
                     # _activate_video_pad rafraîchit lui-même styles et LEDs.
                     if row < len(_VIDEO_ROWS):
                         self._activate_video_pad(_VIDEO_ROWS[row][0])
+                elif slot["type"] == "super":
+                    self._super_press(row)
                 else:
                     # Memory pads individuels
                     mem_col = slot["mem_col"]
@@ -19801,6 +19872,9 @@ class MainWindow(QMainWindow):
         # un pad couleur pris en momentané (bouton FLASH) et un pad mémoire
         # réglé en flash / flash solo. Les autres l'ignorent, comme avant.
         slot = self._fader_map[col] if col < len(self._fader_map) else {}
+        if slot.get("type") == "super":
+            self._super_release(row)
+            return
         if slot.get("type") == "memory":
             mem_col = slot.get("mem_col")
             if mem_col is not None:
@@ -20934,6 +21008,7 @@ class MainWindow(QMainWindow):
             "last_fader_mode": "FX",
             "fx_pads": self.fx_pads,
             "vfx_pads": self.vfx_pads,
+            "super_pads": self.super_pads,
             "effect_superposition": self.effect_superposition,
             "tap_button_mode": self.tap_button_mode,
             "pad_bump_on_zero": self.pad_bump_on_zero,
@@ -21077,6 +21152,9 @@ class MainWindow(QMainWindow):
                 # Un effet retiré d'une version à l'autre ne doit pas laisser un
                 # pad qui pointe dans le vide.
                 self.vfx_pads[vr] = cle if cle in _VIDEO_FX else None
+
+        # Colonne SUPER (absente d'une config plus ancienne = réglage d'usine)
+        self.super_pads = normalize_super_pads(config.get("super_pads"))
 
         # Fader 9 toujours en mode FX
         self._last_fader_mode = "FX"
@@ -23127,6 +23205,12 @@ class MainWindow(QMainWindow):
         etype = ev["type"]
         if etype == "pad":
             self.on_midi_pad(ev["row"], ev["col"])
+        elif etype == "padup":
+            # Relâché : seule la colonne SUPER s'en sert (pads « maintenus »).
+            # Les autres colonnes n'ont jamais reçu de relâché de la tablette.
+            col = int(ev.get("col", -1))
+            if 0 <= col < len(self._fader_map) and self._fader_map[col].get("type") == "super":
+                self._super_release(int(ev.get("row", -1)))
         elif etype == "fader":
             # La tablette envoie 0-100, on_midi_fader attend 0-127. Arrondi au-dessus :
             # reconverti en 0-100, on retombe sur la valeur demandée (50 donnait 49).
@@ -24014,6 +24098,8 @@ class MainWindow(QMainWindow):
         self._bo_t0 = _t.monotonic()
         self.blackout_active = on
         self._refresh_blackout_display()
+        if hasattr(self, '_super_on'):
+            self._refresh_super()
         try:
             self._log_message("Blackout ON" if on else "Blackout OFF", "info")
         except Exception:
@@ -24315,7 +24401,7 @@ class MainWindow(QMainWindow):
             proj.level = 100
             proj.color = QColor(color.red(), color.green(), color.blue())
             self._update_color_wheel(proj, color)
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         self.plan_de_feu.refresh()
 
@@ -24340,7 +24426,7 @@ class MainWindow(QMainWindow):
             proj.level = 100
             proj.color = QColor(color.red(), color.green(), color.blue())
             self._update_color_wheel(proj, color)
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         self.plan_de_feu.refresh()
         return len(targets)
@@ -24364,7 +24450,7 @@ class MainWindow(QMainWindow):
         for proj in targets:
             proj.strobe_speed = new_val
             self._track_manual_strobe(proj, new_val)
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         self.plan_de_feu.refresh()
 
@@ -24463,7 +24549,7 @@ class MainWindow(QMainWindow):
             p.base_color = QColor("black")
             p.color = QColor("black")
             p.level = 0
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         self._ext_clear_selection()
 
@@ -24474,7 +24560,7 @@ class MainWindow(QMainWindow):
     def _ext_blackout(self):
         """Blackout complet (projecteurs, pads, effets)."""
         self.full_blackout()
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         if getattr(self, "plan_de_feu", None):
             self.plan_de_feu.refresh()
@@ -24539,7 +24625,7 @@ class MainWindow(QMainWindow):
             for c, v in zip(self._EXT_SNAP_CHANNELS, entry[4] if len(entry) > 4 else ()):
                 if hasattr(p, c):
                     setattr(p, c, v)
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         if getattr(self, "plan_de_feu", None):
             self.plan_de_feu.refresh()
@@ -24556,7 +24642,7 @@ class MainWindow(QMainWindow):
     def _ext_stop_effects(self):
         """Arrête tous les effets en cours."""
         self.turn_off_all_effects()
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         if getattr(self, "plan_de_feu", None):
             self.plan_de_feu.refresh()
@@ -24592,7 +24678,7 @@ class MainWindow(QMainWindow):
         for proj in targets:
             proj.strobe_speed = val
             self._track_manual_strobe(proj, val)
-        if self.dmx and not self.blackout_active:   # sinon : envoyé au tick, après la porte Blackout
+        if self.dmx and not self.blackout_active and not getattr(self, "_super_on", None):   # sinon : envoyé au tick, après la porte Blackout
             self.dmx.update_from_projectors(self.projectors)
         self.plan_de_feu.refresh()
 
@@ -25241,6 +25327,8 @@ class MainWindow(QMainWindow):
         act_create_manual = m_create.addAction(tr("mw_create_fixture_manual"))
         m_create.addSeparator()
         act_create_ia = m_create.addAction(tr("mw_create_fixture_ai"))
+        m_create.addSeparator()
+        act_create_help = m_create.addAction(tr("mw_create_fixture_help"))
 
         root.addWidget(menubar)
 
@@ -26815,6 +26903,11 @@ class MainWindow(QMainWindow):
                 owners.extend((i, tag) for _ in fd_m["profile"])
             return owners
 
+        def _shown_name(idx):
+            """Nom affiché : celui de l'appareil, sans le « · Master » interne."""
+            g = _matrix_info_for(idx)
+            return g["name"] if g else fixture_data[idx]['name']
+
         def _matrix_hidden(idx):
             """True si idx est un membre de matrice qui ne doit PAS avoir de carte."""
             groups, of_idx = _matrix_view()
@@ -27780,7 +27873,10 @@ class MainWindow(QMainWindow):
             if _sel[0] is None or _sel[0] >= len(fixture_data):
                 return
             fd  = fixture_data[_sel[0]]
-            n   = len(fd['profile'])
+            # Barre/matrice : compter TOUT l'appareil. Le seul Master donnait
+            # « 2 canaux » sur une barre 43CH et la laissait déborder du 512.
+            _mxr = _matrix_info_for(_sel[0])
+            n   = len(_matrix_full_profile(_mxr) if _mxr else fd['profile'])
             max_addr = max(1, 512 - n + 1)
             addr_sb.blockSignals(True)
             addr_sb.setMaximum(max_addr)
@@ -28043,10 +28139,10 @@ class MainWindow(QMainWindow):
             det_stack.setCurrentIndex(1)
             fd = fixture_data[idx]
             gc = _GC.get(fd['group'], "#888")
-            lbl_det_name.setText(fd['name'] or fd['group'])
+            lbl_det_name.setText(_shown_name(idx) or fd['group'])
             lbl_det_group.setText(f"  {self.GROUP_DISPLAY.get(fd['group'], fd['group'])}")
             lbl_det_group.setStyleSheet(f"color:{gc}; font-size:12px; border:none; background:transparent;")
-            det_name_e.blockSignals(True);  det_name_e.setText(fd['name']);  det_name_e.blockSignals(False)
+            det_name_e.blockSignals(True);  det_name_e.setText(_shown_name(idx));  det_name_e.blockSignals(False)
             det_type_cb.blockSignals(True)
             if fd['fixture_type'] in FIXTURE_TYPES:
                 det_type_cb.setCurrentIndex(FIXTURE_TYPES.index(fd['fixture_type']))
@@ -28135,7 +28231,11 @@ class MainWindow(QMainWindow):
             # Adresse AVANT la modif : sert à garder l'ordre des membres d'une
             # barre quand on la réadresse (cf. plus bas).
             _prev_start = fd.get('start_address', 1)
+            # Le champ montre le nom sans suffixe : remettre « · Master ».
+            _old_suf = str(fd.get('name', '')).split(" · ")[1:]
             fd['name']          = det_name_e.text().strip() or fd['group']
+            if fd.get('matrix_id') is not None and _old_suf:
+                fd['name'] = f"{fd['name'].split(' · ')[0]} · {_old_suf[0]}"
             fd['fixture_type']  = det_type_cb.currentData() or det_type_cb.currentText()
             fd['group']         = _selected_group[0] or fd['group']
             fd['universe']      = uni_cb.currentData()
@@ -28241,7 +28341,7 @@ class MainWindow(QMainWindow):
                     "" if fd.get('manufacturer', '') not in ("MyStrow Light", "MyStrow Up")
                     else tr("up_sans_adresse"))
                 card._upd(True, idx in conflicts)
-            lbl_det_name.setText(fd['name'])
+            lbl_det_name.setText(_shown_name(idx))
             gc = _GC.get(fd['group'], "#888")
             lbl_det_group.setText(f"  {self.GROUP_DISPLAY.get(fd['group'], fd['group'])}")
             lbl_det_group.setStyleSheet(f"color:{gc}; font-size:12px; border:none; background:transparent;")
@@ -29489,6 +29589,10 @@ class MainWindow(QMainWindow):
                 self._pending_fixture_select = editor.last_saved
                 _add_fixture()
 
+        def _open_fixture_help():
+            from fixture_help import FixtureHelpDialog
+            FixtureHelpDialog(dialog).exec()
+
         act_new.triggered.connect(_open_wizard)
         act_save.triggered.connect(_do_save)
         act_dflt.triggered.connect(_reset_defaults)
@@ -29497,6 +29601,7 @@ class MainWindow(QMainWindow):
         act_auto.triggered.connect(_auto_address)
         act_create_manual.triggered.connect(_open_fixture_editor)
         act_create_ia.triggered.connect(_open_fixture_editor_ia)
+        act_create_help.triggered.connect(_open_fixture_help)
         act_import.triggered.connect(_import_patch)
         act_export.triggered.connect(_export_patch)
         act_xlsx.triggered.connect(_export_patch_xlsx)
@@ -32404,6 +32509,7 @@ class MainWindow(QMainWindow):
         # Pendant le test, le contrôleur appartient au testeur : ses faders
         # pilotent les canaux 1-9 et ses pads ne doivent plus toucher au show
         # (niveaux de groupe, couleurs, mémoires modifiés en douce).
+        self._super_all_off()   # le relâché d'un pad tenu ne nous parviendra plus
         mh = getattr(self, 'midi_handler', None)
         show_slots = ((mh.fader_changed, self.on_midi_fader),
                       (mh.pad_pressed, self.on_midi_pad),
@@ -32433,6 +32539,7 @@ class MainWindow(QMainWindow):
         self._refresh_play_leds()
         self._refresh_vfx_leds()
         self._refresh_video_leds()
+        self._refresh_super()
         for row, btn in enumerate(self.effect_buttons[:8]):
             self.midi_handler.set_pad_led(row, 8, 1 if btn.active else 0)
         # Rangée MUTE (APC mini) : le testeur s'en sert pour changer de page
@@ -33974,16 +34081,22 @@ class MainWindow(QMainWindow):
         # Calculer les overrides HTP sans modifier les projecteurs
         overrides = self._compute_htp_overrides()
 
-        # Stocker les overrides sur le plan de feu
-        self.plan_de_feu.set_htp_overrides(overrides if overrides else None)
+        # Stocker les overrides sur le plan de feu (colonne SUPER par-dessus :
+        # copie, `overrides` sert ensuite à l'envoi)
+        sup_display = self._super_display()
+        self.plan_de_feu.set_htp_overrides({**(overrides or {}), **sup_display} or None)
+        self._push_super_3d(sup_display)
         # Solo FLASH KILL : le montrer a l'ecran. La coupure elle-meme se fait
         # juste avant l'envoi et se defait aussitot (aucun etat du show n'est
         # touche), donc le plan 2D restait allume alors que les lampes etaient
         # noires - le solo avait l'air de ne rien faire.
         if hasattr(self.plan_de_feu, 'set_kill_display'):
             # Blackout maintenu : tout éteint à l'écran aussi (set vide = aucun groupe épargné)
+            _sup = self._super_light()
             self.plan_de_feu.set_kill_display(
-                set() if self.blackout_active else self._kill_solo_groups())
+                set() if self.blackout_active or (_sup and _sup["a"] == "blackout")
+                else {SUPER_GROUPS[_sup["g"]]} if _sup and _sup["a"] == "solo"
+                else None if _sup else self._kill_solo_groups())
         if self.blackout_active:
             self._place_blackout_banner()
 
@@ -34007,6 +34120,8 @@ class MainWindow(QMainWindow):
             # suivant) : la coupure se fait donc ICI, juste avant l'envoi, et se
             # défait aussitôt après. Aucun état du show n'est modifié.
             saved_kill = self._apply_flash_kill_gate()
+            # Colonne SUPER : blackout / plein feu / strobe tenus au pad.
+            saved_super = self._apply_super_gate()
             # BLACKOUT maintenu : vraiment le dernier mot (cf. toggle_blackout)
             saved_bo = self._apply_blackout_gate()
 
@@ -34016,6 +34131,7 @@ class MainWindow(QMainWindow):
 
             # Restaurer dans l'ordre inverse de l'application
             self._restore_flash_kill_gate(saved_bo)
+            self._restore_super_gate(saved_super)
             self._restore_flash_kill_gate(saved_kill)
             self._restore_editor_live_overrides(saved_editor)
 
