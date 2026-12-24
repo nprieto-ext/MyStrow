@@ -18,18 +18,24 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections import Counter
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QLocale, QDate, QPointF, QRectF, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QImage,
+from PySide6.QtCore import QLocale, QDate, QPointF, QRectF, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import QFileDialog, QWidget
 
+from annee_stats import nom_couleur
 from i18n import get_language, tr, tr_name
 
 DOSSIER = Path.home()
@@ -39,6 +45,11 @@ L, H = 1080, 1920            # repère de dessin, et taille de l'image partagée
 DUREE_S = 6.0
 ATTENTE_LIGHT_S = 5.0         # au-delà, la story part sans MyStrow Light
 JAUNE = "#ffd600"
+VIDEO_L, VIDEO_H, VIDEO_IPS = 720, 1280, 30
+VIDEO_S = {"intro": 2.6, "final": 4.5}     # secondes par écran dans la vidéo
+VIDEO_S_DEFAUT = 3.2
+_MEDIAS = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aif", ".aiff",
+           ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv")
 
 _COULEURS_USINE = ("#ffffff", "#ff0000", "#ff8800", "#ffdd00",
                    "#00ff00", "#00dddd", "#0000ff", "#ff00ff")
@@ -95,6 +106,32 @@ def _deux_couleurs(compte) -> list:
     return [une, autre] if autre != une else [une]
 
 
+def couleur_annee(sources) -> dict:
+    """Couleur dominante. `sources` : un Counter {couleur: poids} par origine
+    (mémoires, effets, REC) ; chacune pèse autant, sinon un REC de 400 blocs
+    écraserait tout. Le blanc et le noir ne sont pas des couleurs de l'année."""
+    parts, teintes, vues = Counter(), {}, 0
+    for source in sources:
+        utiles = {}
+        for c, n in source.items():
+            q = QColor(c)
+            if q.isValid() and q.value() >= PLUS_VIF and n > 0:
+                nom = nom_couleur(q.hue(), q.saturation())
+                if nom != "blanc":
+                    utiles[q.name()] = (nom, n)
+        total = sum(n for _, n in utiles.values())
+        vues += len(utiles)
+        for c, (nom, n) in utiles.items():
+            parts[nom] += n / total
+            teintes.setdefault(nom, Counter())[c] += n / total
+    if vues < 3:
+        return {}
+    somme = sum(parts.values())
+    return {"nom": parts.most_common(1)[0][0], "parts": [
+        [nom, teintes[nom].most_common(1)[0][0], round(100 * v / somme)]
+        for nom, v in parts.most_common(4)]}
+
+
 def donnees(compte: dict, effets_usine=()) -> dict:
     """Tous les chiffres de la story. Clé absente = écran absent."""
     d = {}
@@ -130,13 +167,13 @@ def donnees(compte: dict, effets_usine=()) -> dict:
     effets = _json(DOSSIER / ".mystrow_custom_effects.json")
     effets = [e for e in effets if isinstance(e, dict)
               and e.get("name") not in effets_usine] if isinstance(effets, list) else []
+    couls = {}
     if len(effets) >= 2:
         # « Custom » ne dit rien au client : montré seulement s'il n'y a que ça.
         genre = lambda e: {"": "Custom", "Strobe Rapide": "Strobe"}.get(
             str(e.get("type") or ""), str(e.get("type") or ""))
         types = Counter(genre(e) for e in effets)
         tops = [x for x in types.most_common() if x[0] != "Custom"] or types.most_common()
-        couls = {}
         for e in effets:
             for x in e.get("layers") or []:
                 # `color1` vaut rouge par défaut, même sur un strobe ou un pan :
@@ -167,11 +204,14 @@ def donnees(compte: dict, effets_usine=()) -> dict:
         d["memoires"] = {"n": len(pads), "pads": pads,
                          "positions": len(akai.get("position_presets") or [])}
 
-    recs, blocs, duree, meilleur = 0, 0, 0, []
+    recs, blocs, duree, meilleur, long, medias, teintes = 0, 0, 0, [], 0, set(), Counter()
     for f in (_json(DOSSIER / ".maestro_recent.json") or [])[:10]:
         show = _json(f)
         lignes = show.get("sequence") if isinstance(show, dict) else show
         for ligne in lignes if isinstance(lignes, list) else []:
+            media = str(ligne.get("p") or "").lower() if isinstance(ligne, dict) else ""
+            if media.endswith(_MEDIAS):
+                medias.add(media)
             seq = ligne.get("sequence") if isinstance(ligne, dict) else None
             clips = [c for c in (seq.get("clips") or []) if isinstance(c, dict)] \
                 if isinstance(seq, dict) else []
@@ -179,6 +219,9 @@ def donnees(compte: dict, effets_usine=()) -> dict:
                 recs += 1
                 blocs += len(clips)
                 duree += int(seq.get("duration") or 0)
+                long = max(long, int(seq.get("duration") or 0))
+                for c in clips:
+                    teintes[str(c.get("color") or "")] += int(c.get("duration") or 0)
                 if len(clips) > len(meilleur):
                     meilleur = clips
     if recs:
@@ -187,10 +230,17 @@ def donnees(compte: dict, effets_usine=()) -> dict:
             if c.get("track") not in pistes:
                 pistes.append(c.get("track"))
         d["rec"] = {"n": recs, "blocs": blocs, "minutes": round(duree / 60000),
+                    "long": round(long / 60000),
                     "clips": [(pistes.index(c.get("track")), int(c.get("start") or 0),
                                int(c.get("duration") or 0), str(c.get("color") or "#ffffff"))
                               for c in meilleur][:400],
                     "pistes": len(pistes)}
+    if len(medias) >= 3:
+        d["morceaux"] = {"n": len(medias)}
+    coul = couleur_annee([Counter(pads if len(pads) >= 2 else []),
+                          sum(couls.values(), Counter()), teintes])
+    if coul:
+        d["couleur"] = coul
     return d
 
 
@@ -223,7 +273,8 @@ def donnees_light() -> dict:
 
 
 def matiere(d: dict) -> int:
-    return sum(k in d for k in ("projecteurs", "effets", "memoires", "rec", "light"))
+    return sum(k in d for k in ("projecteurs", "effets", "memoires", "rec",
+                               "morceaux", "light"))
 
 
 def ecrans(d: dict) -> list:
@@ -232,7 +283,7 @@ def ecrans(d: dict) -> list:
         out.append("depuis")
     if "projecteurs" in d:
         out += ["projecteurs", "univers"]
-    out += [k for k in ("effets", "memoires", "rec", "light") if k in d]
+    out += [k for k in ("effets", "memoires", "couleur", "rec", "morceaux", "light") if k in d]
     return out + ["final"]
 
 
@@ -403,9 +454,14 @@ def _tete(p, n, cle, t, un=False):
         return _titre(p, tr("story_" + cle + ("_un" if un and n == 1 else "")), y - 34, 80)
 
 
-def _logo(p, x, y, cote):
+@lru_cache(maxsize=1)
+def _pixmap_logo():
     from core import resource_path
-    pm = QPixmap(resource_path("logo.png"))
+    return QPixmap(resource_path("logo.png"))
+
+
+def _logo(p, x, y, cote):
+    pm = _pixmap_logo()
     if not pm.isNull():
         p.drawPixmap(QRectF(x, y, cote, cote), pm, QRectF(pm.rect()))
 
@@ -436,7 +492,7 @@ def dessiner(p, d: dict, ecran: str, t: float, horloge: float = None):
         p.translate(math.sin(t * 90) * f, math.cos(t * 75) * f)
     {"intro": _intro, "depuis": _depuis, "projecteurs": _projecteurs,
      "univers": _univers, "effets": _effets, "memoires": _memoires,
-     "rec": _rec, "light": _light, "final": _final}[ecran](p, d, t)
+     "couleur": _couleur, "morceaux": _morceaux, "rec": _rec, "light": _light, "final": _final}[ecran](p, d, t)
     p.restore()
 
 
@@ -639,6 +695,90 @@ def _memoires(p, d, t):
         _pastilles(p, [tr("story_positions", n=_nombre(x["positions"]))], 1430, t)
 
 
+def _couleur(p, d, t):
+    """La couleur la plus présente envahit l'écran."""
+    x = d["couleur"]
+    coul = _vif(x["parts"][0][1])
+    p.save()
+    rond = QPainterPath()
+    rayon = 1500 * _ease(t, 0.35, 0.9)
+    rond.addEllipse(QPointF(L / 2, 800), rayon, rayon)
+    p.setClipPath(rond, Qt.IntersectClip)
+    g = QLinearGradient(0, 0, 0, H)
+    g.setColorAt(0, coul.lighter(112))
+    g.setColorAt(1, coul.darker(135))
+    p.fillRect(QRectF(-40, -40, L + 80, H + 80), g)
+    haut = QLinearGradient(0, 0, 0, 260)          # la barre et le ✕ restent lisibles
+    haut.setColorAt(0, QColor(7, 7, 7, 200))
+    haut.setColorAt(1, QColor(7, 7, 7, 0))
+    p.fillRect(QRectF(-40, -40, L + 80, 300), haut)
+    p.restore()
+    with _Claque(p, 440, t):
+        _titre(p, tr("story_couleur"), 340, 92)
+    nom = tr("story_c_" + x["nom"]).upper()
+    px = 330
+    while px > 80 and QFontMetricsF(_police(px)).horizontalAdvance(nom) > L - 130:
+        px -= 4
+    clair = .3 * coul.redF() + .59 * coul.greenF() + .11 * coul.blueF() > .5
+    with _Claque(p, 860, t, 0.75):
+        p.setPen(QColor(FOND if clair else "#ffffff"))
+        p.setFont(_police(px))
+        p.drawText(QRectF(0, 640, L, 440), int(Qt.AlignCenter), nom)
+    # Le reste de la palette, avec sa part.
+    parts = x["parts"]
+    pas = 230
+    larg = pas * len(parts) + 40
+    with _Claque(p, 1310, t, 1.15):
+        p.setPen(QPen(QColor(BORD), 3))
+        p.setBrush(QColor(CARTE))
+        p.drawRoundedRect(QRectF((L - larg) / 2, 1180, larg, 270), 36, 36)
+        for i, (_, c, part) in enumerate(parts):
+            cx = (L - larg) / 2 + 20 + pas * (i + .5)
+            p.setPen(Qt.NoPen)
+            p.setBrush(_vif(c))
+            p.drawEllipse(QPointF(cx, 1280), 58, 58)
+            p.setPen(QColor("#ffffff"))
+            p.setFont(_police(46))
+            p.drawText(QRectF(cx - pas / 2, 1355, pas, 70), int(Qt.AlignCenter), f"{part} %")
+
+
+def _morceaux(p, d, t):
+    x = d["morceaux"]
+    _tete(p, x["n"], "morceaux", t)
+    # Un disque qui tourne : un sillon lumineux par morceau (30 au plus).
+    c, rayon = QPointF(L / 2, 1090), 350
+    with _Claque(p, c.y(), t, 0.4):
+        _lueur(p, c.x(), c.y(), 560, JAUNE, 45)
+        p.setPen(QPen(QColor(BORD), 4))
+        p.setBrush(QColor("#0d0d0f"))
+        p.drawEllipse(c, rayon, rayon)
+        n = min(30, x["n"])
+        palette = _palette(d)
+        p.setBrush(Qt.NoBrush)
+        for i in range(n):
+            if _ease(t, 0.7 + i * .04, .2) < .5:
+                continue
+            r = 140 + (rayon - 160) * (i + .5) / n
+            boite = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)
+            p.setPen(QPen(QColor("#26262a"), 2))
+            p.drawEllipse(boite)
+            q = _vif(palette[i % len(palette)], JAUNE)
+            p.setPen(QPen(q, min(9, (rayon - 160) / n * .62), Qt.SolidLine, Qt.RoundCap))
+            depart = i * 137.5 - t * 75
+            p.drawArc(boite, round((depart % 360) * 16), round((70 + 50 * math.sin(i * 2.1)) * 16))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(JAUNE))
+        p.drawEllipse(c, 118, 118)
+        p.save()
+        p.translate(c)
+        p.rotate((t * 75) % 360)
+        rond = QPainterPath()
+        rond.addEllipse(QPointF(0, 0), 78, 78)
+        p.setClipPath(rond, Qt.IntersectClip)
+        _logo(p, -78, -78, 156)
+        p.restore()
+
+
 def _rec(p, d, t):
     x = d["rec"]
     _tete(p, x["n"], "rec", t, True)
@@ -662,6 +802,8 @@ def _rec(p, d, t):
     s = [tr("story_rec_blocs", n=_nombre(x["blocs"]))]
     if x["minutes"] >= 2:
         s.append(tr("story_rec_minutes", n=_nombre(x["minutes"])))
+    if x["n"] > 1 and x["long"] >= 2:
+        s.append(tr("story_rec_long", n=_nombre(x["long"])))
     _pastilles(p, s, 1390, t)
 
 
@@ -739,7 +881,10 @@ def _final(p, d, t):
     lignes = [(d[c]["pic" if c == "light" else "n"], nom, un)
               for c, nom, un in (("projecteurs", "projos", True), ("univers", "univers", True),
                                  ("effets", "effets", False), ("memoires", "memoires", False),
+                                 ("morceaux", "morceaux", False),
                                  ("rec", "rec", True), ("light", "light", True)) if c in d]
+    if "couleur" in d:
+        lignes.append((None, "couleur", False))
     pas = min(168, (1440 - y - 30) / max(1, len(lignes)))
     y += 30
     for i, (n, cle, un) in enumerate(lignes):
@@ -748,10 +893,18 @@ def _final(p, d, t):
             p.setPen(QPen(QColor(BORD), 3))
             p.setBrush(QColor(CARTE))
             p.drawRoundedRect(r, 24, 24)
-            p.setPen(QColor(JAUNE))
-            p.setFont(_police(min(76, pas * .6)))
-            p.drawText(r.adjusted(34, 0, 0, 0), int(Qt.AlignLeft | Qt.AlignVCenter), _nombre(n))
-            nom = tr("story_" + cle + ("_un" if un and n == 1 else ""))
+            if n is None:
+                p.setPen(Qt.NoPen)
+                p.setBrush(_vif(d["couleur"]["parts"][0][1]))
+                rr = min(38, r.height() * .32)
+                p.drawEllipse(QPointF(r.x() + 36 + rr, r.center().y()), rr, rr)
+                nom = tr("story_couleur_ligne", c=tr("story_c_" + d["couleur"]["nom"]))
+            else:
+                p.setPen(QColor(JAUNE))
+                p.setFont(_police(min(76, pas * .6)))
+                p.drawText(r.adjusted(34, 0, 0, 0), int(Qt.AlignLeft | Qt.AlignVCenter),
+                           _nombre(n))
+                nom = tr("story_" + cle + ("_un" if un and n == 1 else ""))
             px = 44
             while px > 24 and QFontMetricsF(_police(px, False)).horizontalAdvance(nom) > 650:
                 px -= 1
@@ -775,6 +928,109 @@ def image(d: dict) -> QImage:
     return img
 
 
+# ── Vidéo ────────────────────────────────────────────────────────────────────
+# Fabriquée par un AUTRE processus MyStrow (`--story-video dossier`), en priorité
+# basse : dessiner mille images ici bloquerait l'envoi DMX pendant une minute.
+
+def video_possible() -> bool:
+    """QVideoFrameInput date de Qt 6.8 : absent du Mac Intel (6.7)."""
+    try:
+        from PySide6.QtMultimedia import QVideoFrameInput  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def lancer_video(d: dict):
+    """Démarre la fabrication. Rend (processus, dossier) : dans le dossier,
+    `avance` (0-100) puis `story.mp4` quand le processus rend 0."""
+    dossier = Path(tempfile.mkdtemp(prefix="mystrow_story_"))
+    x = dict(d)
+    if "depuis" in x:
+        x["depuis"] = x["depuis"].isoformat()
+    (dossier / "donnees.json").write_text(
+        json.dumps({"langue": get_language(), "d": x}), encoding="utf-8")
+    cmd = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        cmd.append(str(Path(__file__).with_name("main.py")))
+    options = {}
+    if sys.platform == "win32":
+        options["creationflags"] = (subprocess.BELOW_NORMAL_PRIORITY_CLASS
+                                    | subprocess.CREATE_NO_WINDOW)
+    return subprocess.Popen(cmd + ["--story-video", str(dossier)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            **options), dossier
+
+
+def fabriquer_video(dossier) -> int:
+    """Corps du processus vidéo. Code de sortie : 0 = `story.mp4` est complet."""
+    import i18n
+    from PySide6.QtMultimedia import (QMediaCaptureSession, QMediaFormat, QMediaRecorder,
+                                      QVideoFrame, QVideoFrameInput)
+    if hasattr(os, "nice"):
+        os.nice(10)
+    dossier = Path(dossier)
+    app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    x = json.loads((dossier / "donnees.json").read_text(encoding="utf-8"))
+    i18n._LANG_CACHE = x["langue"]            # jamais set_language : il écrit sur le disque
+    d = x["d"]
+    if "depuis" in d:
+        d["depuis"] = date.fromisoformat(d["depuis"])
+    images = [(e, i / VIDEO_IPS) for e in ecrans(d)
+              for i in range(round(VIDEO_S.get(e, VIDEO_S_DEFAUT) * VIDEO_IPS))]
+    sortie = dossier / "story.mp4"
+    fmt = QMediaFormat(QMediaFormat.MPEG4)
+    fmt.setVideoCodec(QMediaFormat.VideoCodec.H264)
+    entree, session, rec = QVideoFrameInput(), QMediaCaptureSession(), QMediaRecorder()
+    session.setVideoFrameInput(entree)
+    session.setRecorder(rec)
+    rec.setMediaFormat(fmt)
+    rec.setQuality(QMediaRecorder.VeryHighQuality)
+    rec.setVideoResolution(VIDEO_L, VIDEO_H)
+    rec.setVideoFrameRate(VIDEO_IPS)
+    rec.setOutputLocation(QUrl.fromLocalFile(str(sortie)))
+    rec.setAutoStop(True)
+    etat = {"i": 0, "prete": None, "code": 1, "vu": time.monotonic()}
+
+    def _dessine(i):
+        ecran, t = images[i]
+        img = QImage(VIDEO_L, VIDEO_H, QImage.Format_RGB32)
+        p = QPainter(img)
+        p.scale(VIDEO_L / L, VIDEO_H / H)
+        dessiner(p, d, ecran, t, i / VIDEO_IPS)
+        p.end()
+        f = QVideoFrame(img)
+        f.setStartTime(i * 1_000_000 // VIDEO_IPS)
+        f.setEndTime((i + 1) * 1_000_000 // VIDEO_IPS)
+        return f
+
+    def _envoyer():
+        while etat["i"] <= len(images):
+            i = etat["i"]
+            if etat["prete"] is None:         # une image refusée n'est pas redessinée
+                etat["prete"] = _dessine(i) if i < len(images) else QVideoFrame()
+            if not entree.sendVideoFrame(etat["prete"]):
+                return
+            etat.update(i=i + 1, prete=None, vu=time.monotonic())
+            if i % 15 == 0:
+                (dossier / "avance").write_text(str(100 * i // len(images)))
+
+    def _change(e):
+        if e == QMediaRecorder.StoppedState:
+            etat["code"] = 0 if etat["i"] > len(images) and sortie.exists() else 1
+            app.quit()
+
+    garde = QTimer()                          # encodeur muet : on n'attend pas sans fin
+    garde.timeout.connect(lambda: time.monotonic() - etat["vu"] > 30 and app.exit(1))
+    garde.start(1000)
+    entree.readyToSendVideoFrame.connect(_envoyer)
+    rec.recorderStateChanged.connect(_change)
+    rec.errorOccurred.connect(lambda *_: app.exit(1))
+    rec.record()
+    app.exec()
+    return etat["code"]
+
+
 # ── Fenêtre ──────────────────────────────────────────────────────────────────
 
 class Story(QWidget):
@@ -792,6 +1048,11 @@ class Story(QWidget):
         self._occupe, self._appui, self._info = occupe, None, ""
         self._horloge = 0.0
         self._pause = False
+        self._video = None              # (processus, dossier, destination)
+        self._avance = 0
+        self._sait_filmer = video_possible()
+        # Quitter MyStrow n'envoie pas de closeEvent aux fenêtres filles.
+        QGuiApplication.instance().aboutToQuit.connect(self._arreter_video)
         ecran = (parent.screen() if parent else None) or QGuiApplication.primaryScreen()
         zone = ecran.availableGeometry()
         h = int(min(860, zone.height() * .9))
@@ -808,8 +1069,9 @@ class Story(QWidget):
     # Zones cliquables, dans le repère de dessin
     _FERMER = QRectF(L - 170, 70, 130, 130)
     _REVOIR = QRectF(40, 70, 130, 130)
-    _SAUVER = QRectF(90, 1650, 560, 130)
-    _COPIER = QRectF(680, 1650, 310, 130)
+    _VIDEO = QRectF(90, 1650, 620, 130)
+    _IMAGE = QRectF(740, 1650, 250, 130)
+    _IMAGE_SEULE = QRectF(200, 1650, 680, 130)
 
     def _tick(self):
         t = time.monotonic()
@@ -817,6 +1079,7 @@ class Story(QWidget):
         if self._occupe():
             self.close()          # le spectacle démarre : on s'efface
             return
+        self._suivre_video()
         if self._appui is None and not self._pause:
             self._t += dt
             self._horloge += dt
@@ -855,8 +1118,18 @@ class Story(QWidget):
         p.drawLine(QPointF(c.x() - 20, c.y() - 20), QPointF(c.x() + 20, c.y() + 20))
         p.drawLine(QPointF(c.x() - 20, c.y() + 20), QPointF(c.x() + 20, c.y() - 20))
         if self._ecrans[self._i] == "final":
-            self._bouton(p, self._SAUVER, tr("story_enregistrer"), True)
-            self._bouton(p, self._COPIER, tr("story_copier"), False)
+            if self._sait_filmer:
+                self._bouton(p, self._VIDEO, tr("story_video_cours", n=self._avance)
+                             if self._video else tr("story_video"), not self._video)
+                if self._video:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(JAUNE))
+                    b = self._VIDEO
+                    p.drawRoundedRect(QRectF(b.x() + 24, b.bottom() - 20,
+                                             (b.width() - 48) * max(2, self._avance) / 100, 8), 4, 4)
+                self._bouton(p, self._IMAGE, tr("story_image"), False)
+            else:
+                self._bouton(p, self._IMAGE_SEULE, tr("story_enregistrer"), True)
             c = self._REVOIR.center()           # flèche circulaire : revoir
             p.setPen(QPen(QColor("#ffffff"), 7, Qt.SolidLine, Qt.RoundCap))
             p.setBrush(Qt.NoBrush)
@@ -893,10 +1166,10 @@ class Story(QWidget):
         if self._ecrans[self._i] == "final":
             if self._REVOIR.contains(pos):
                 return "revoir"
-            if self._SAUVER.contains(pos):
-                return "sauver"
-            if self._COPIER.contains(pos):
-                return "copier"
+            if self._sait_filmer and self._VIDEO.contains(pos):
+                return "video"
+            if (self._IMAGE if self._sait_filmer else self._IMAGE_SEULE).contains(pos):
+                return "image"
         return "avant" if pos.x() < L * .33 else "apres"
 
     def mousePressEvent(self, e):
@@ -904,7 +1177,7 @@ class Story(QWidget):
             self._appui = (time.monotonic(), self._zone(self._pos(e)))
 
     def mouseMoveEvent(self, e):
-        bouton = self._zone(self._pos(e)) in ("fermer", "revoir", "sauver", "copier")
+        bouton = self._zone(self._pos(e)) in ("fermer", "revoir", "video", "image")
         self.setCursor(Qt.PointingHandCursor if bouton else Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, e):
@@ -917,11 +1190,10 @@ class Story(QWidget):
             self.close()
         elif zone == "revoir":
             self._aller(-len(self._ecrans))
-        elif zone == "sauver":
+        elif zone == "image":
             self._sauver()
-        elif zone == "copier":
-            QGuiApplication.clipboard().setImage(image(self._d))
-            self._info = tr("story_copie_ok")
+        elif zone == "video":
+            self._filmer()
         elif time.monotonic() - t0 < 0.35:      # plus long = simple pause
             self._aller(-1 if zone == "avant" else 1)
 
@@ -932,6 +1204,65 @@ class Story(QWidget):
             self._aller(1 if e.key() == Qt.Key_Right else -1)
         else:
             super().keyPressEvent(e)
+
+    def _filmer(self):
+        if self._video:
+            return
+        dossier = QStandardPaths.writableLocation(QStandardPaths.MoviesLocation)
+        self._pause = True
+        try:
+            f, _ = QFileDialog.getSaveFileName(
+                self, tr("story_video"),
+                os.path.join(dossier, f"MyStrow {ANNEE}.mp4"), "MP4 (*.mp4)")
+        finally:
+            self._pause = False
+        if not f:
+            return
+        self._avance, self._info = 0, ""
+        try:
+            self._video = (*lancer_video(self._d),
+                           f if f.lower().endswith(".mp4") else f + ".mp4")
+        except OSError as e:
+            print(f"[Story] vidéo : {e}")
+            self._info = tr("story_video_ko")
+
+    def _suivre_video(self):
+        if not self._video:
+            return
+        proc, dossier, dest = self._video
+        try:
+            self._avance = int((dossier / "avance").read_text() or 0)
+        except (OSError, ValueError):
+            pass
+        if proc.poll() is None:
+            return
+        self._video = None
+        try:
+            if proc.returncode:
+                raise OSError(f"code {proc.returncode}")
+            shutil.move(str(dossier / "story.mp4"), dest)
+            self._info = tr("story_video_ok")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(dest)))
+        except OSError as e:
+            print(f"[Story] vidéo : {e}")
+            self._info = tr("story_video_ko")
+        shutil.rmtree(dossier, ignore_errors=True)
+
+    def closeEvent(self, e):
+        self._arreter_video()
+        super().closeEvent(e)
+
+    def _arreter_video(self):
+        """Story fermée, spectacle lancé ou MyStrow quitté : on arrête net."""
+        if self._video:
+            proc, dossier, _ = self._video
+            self._video = None
+            proc.kill()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                pass
+            shutil.rmtree(dossier, ignore_errors=True)
 
     def _sauver(self):
         dossier = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation)

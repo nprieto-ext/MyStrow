@@ -49,6 +49,12 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
+# Processus auxiliaire : la vidéo de la story de fin d'année (story_mystrow).
+# Avant tout le reste : ni fenêtre, ni DMX, ni MIDI.
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--story-video":
+    import story_mystrow
+    sys.exit(story_mystrow.fabriquer_video(sys.argv[2]))
+
 # ------------------------------------------------------------------
 # CHROMIUM (plan 3D) : ne jamais tuer MyStrow quand le GPU flanche
 # Quand son processus GPU plante plusieurs fois (pilote graphique instable),

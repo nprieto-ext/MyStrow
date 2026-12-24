@@ -4,6 +4,7 @@ import pathlib
 import string
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date
 
 from PySide6.QtWidgets import QApplication
@@ -106,6 +107,8 @@ class StoryTest(unittest.TestCase):
     def test_tous_les_ecrans_dans_toutes_les_langues(self):
         d = self.complet()
         d["light"] = {"sessions": 3, "pic": 47}
+        d["morceaux"] = {"n": 24}
+        d["couleur"] = {"nom": "jaune", "parts": [["jaune", "#ffdd00", 61], ["bleu", "#0000ff", 39]]}
         for langue in i18n._LANGS:
             i18n._LANG_CACHE = langue
             for e in s.ecrans(d):
@@ -118,11 +121,51 @@ class StoryTest(unittest.TestCase):
         img = s.QImage(s.L, s.H, s.QImage.Format_RGB32)
         for langue in i18n._LANGS:
             i18n._LANG_CACHE = langue
-            for cle in ("projos", "univers", "effets", "memoires", "rec", "light"):
+            for cle in ("projos", "univers", "effets", "memoires", "rec", "morceaux", "light"):
                 p = s.QPainter(img)
                 bas = s._tete(p, 1234, cle, 99.0)
                 p.end()
                 self.assertLess(bas, 700, (langue, cle))
+
+    def test_couleur_de_l_annee(self):
+        C = s.Counter
+        # Chaque origine pèse autant : 5000 blocs verts ne battent pas deux sources rouges.
+        d = s.couleur_annee([C({"#ff0000": 3, "#0000ff": 1, "#ffffff": 50}),
+                             C({"#ff0000": 2}), C({"#00ff00": 5000})])
+        self.assertEqual(d["nom"], "rouge")
+        self.assertEqual([p[2] for p in d["parts"]], [58, 33, 8])
+        self.assertEqual(s.couleur_annee([C({"#ffffff": 9, "#000000": 4}), C(), C()]), {})
+
+    def test_morceaux_comptes_une_fois(self):
+        show = s.DOSSIER / "b.tui"
+        show.write_text(json.dumps([{"type": "media", "p": p} for p in
+                                    ("a.mp3", "A.MP3", "b.wav", "c.mp4", "logo.png")]))
+        self.pose(".maestro_recent.json", [str(show)])
+        self.assertEqual(s.donnees({})["morceaux"]["n"], 3)
+
+    @unittest.skipUnless(s.video_possible(), "Qt < 6.8")
+    def test_video_fabriquee_puis_arretee_si_on_ferme(self):
+        f = s.Story({"depuis": date(2026, 4, 6)})
+        f.setAttribute(s.Qt.WA_DeleteOnClose, False)
+        dest = s.DOSSIER / "sortie.mp4"
+        ouverts = []
+        with unittest.mock.patch.object(s.QDesktopServices, "openUrl", ouverts.append):
+            f._video = (*s.lancer_video(f._d), str(dest))
+            dossier = f._video[1]
+            fin = s.time.monotonic() + 60
+            while f._video and s.time.monotonic() < fin:
+                s.time.sleep(.1)
+                f._suivre_video()
+        self.assertEqual(f._info, i18n.tr("story_video_ok"))
+        self.assertGreater(dest.stat().st_size, 100_000)
+        self.assertIn(b"ftyp", dest.read_bytes()[:16])
+        self.assertEqual((len(ouverts), dossier.exists()), (1, False))
+        proc, dossier = s.lancer_video(f._d)
+        f._video = (proc, dossier, str(dest))
+        f.show()
+        f.close()
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(dossier.exists())
 
     def test_un_telephone_dessine_par_telephone(self):
         for n in range(1, 21):
