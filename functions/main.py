@@ -58,6 +58,8 @@ from google.api_core.exceptions import Conflict
 
 import amazon_mcf
 import declaration
+# Cloud Function « Je n'arrive pas à créer ma fixture » (Patch DMX).
+from fixture_request_http import fixture_request  # noqa: F401
 
 _db = None
 
@@ -2668,9 +2670,15 @@ def livraison_estimation(req: https_fn.Request) -> https_fn.Response:
         # date de réassort (pack 2 mois épuisé le 27/11/2026 : « livré d'ici le
         # 21 janvier » affiché alors que 18 packs 1 an attendaient au dépôt).
         sku = next((s for s in dict.fromkeys(_PACKS.values()) if int(stock.get(s, 0)) > 0),
-                   "MS-DMX-2M")
-        est = _estim_cached(("cp", pays, cp[:2], heure, sku), 3600,
-                            lambda: amazon_mcf.preview(cp, sku=sku, country=pays))
+                   None)
+        # Tout à 0 : Amazon refuse l'estimation (HTTP 400 « No inventory »). Le
+        # stock partait avec l'erreur, et /shop affichait « En stock » par
+        # défaut, commande ouverte (24/12/2026). On renvoie donc le stock seul.
+        if sku is None:
+            est = {"fulfillable": False, "earliest": "", "latest": ""}
+        else:
+            est = _estim_cached(("cp", pays, cp[:2], heure, sku), 3600,
+                                lambda: amazon_mcf.preview(cp, sku=sku, country=pays))
     except Exception as e:
         print(f"[Estimation] {cp} : {e}")
         return https_fn.Response(json.dumps({"ok": False, "raison": "api"}),
@@ -7303,14 +7311,15 @@ def _run_purge_downloads(mois: int = 13) -> int:
         total += len(docs)
 
 
-def _run_purge_assistant(mois: int = 12) -> int:
-    """Efface les demandes remontées par l'assistant (`assistant_reports`) au-delà
-    de `mois` mois : la politique de confidentialité annonce « 12 mois au plus »."""
+def _run_purge_assistant(mois: int = 12, collection: str = "assistant_reports") -> int:
+    """Efface les documents de `collection` (demandes de l'assistant, demandes de
+    fixture) au-delà de `mois` mois : la politique de confidentialité annonce
+    « 12 mois au plus »."""
     db     = _get_db()
     limite = time.time() - mois * 30.44 * 86400
     total  = 0
     while True:
-        docs = list(db.collection("assistant_reports").where("created_at", "<", limite).limit(400).stream())
+        docs = list(db.collection(collection).where("created_at", "<", limite).limit(400).stream())
         if not docs:
             return total
         batch = db.batch()
@@ -7418,6 +7427,7 @@ def declaration_mensuelle(event: scheduler_fn.ScheduledEvent) -> None:
 def purge_journaux(event: scheduler_fn.ScheduledEvent) -> None:
     print(f"[Purge] {_run_purge_downloads()} téléchargement(s) de plus de 13 mois effacé(s)")
     print(f"[Purge] {_run_purge_assistant()} remontée(s) de l'assistant de plus de 12 mois effacée(s)")
+    print(f"[Purge] {_run_purge_assistant(collection='fixture_requests')} demande(s) de fixture de plus de 12 mois effacée(s)")
 
 
 # ── MyStrow Light : surveillance du relais live.mystrow.fr ──────────────────────
