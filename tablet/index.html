@@ -758,7 +758,7 @@ window.addEventListener('orientationchange',()=>setTimeout(()=>{ resizeCanvas();
 function sendEvent(data){
   // Mode démo de l'app : un état local remplace le PC.
   if(window.MYSTROW_SEND){ window.MYSTROW_SEND(data); return; }
-  fetch(API_BASE+'/api/event',{method:'POST',headers:_authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(data)})
+  return fetch(API_BASE+'/api/event',{method:'POST',headers:_authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(data)})
     .then(r=>{ if(r.status===401) _checkAuthAfterError(); }).catch(()=>{});
 }
 
@@ -793,20 +793,60 @@ Object.values(effEls).forEach(el=>{
 });
 
 // ── Fader drag ───────────────────────────────────────────────────────────────
+// Le PC renvoie chaque valeur reçue. Tant que CETTE tablette tient le fader (et
+// juste après), ces retours ne bougent pas le curseur : ils arrivent en retard et
+// lui feraient refaire tout le trajet. La dernière valeur du PC est appliquée
+// une fois le calme revenu, le PC garde donc toujours le dernier mot.
+const FADER_CALME_MS=400, FADER_ATTENTE_MAX_MS=2000;
+function setFaderRemote(idx,value){
+  const fd=faderData[idx]; if(!fd) return;
+  if(!fd.held){ setFaderUI(idx,value); return; }
+  fd.remote=value;
+  if(fd.releasedAt) _faderSettle(idx);
+}
+function _faderSettle(idx){
+  const fd=faderData[idx]; clearTimeout(fd.settle);
+  const reste=Math.max(0,fd.releasedAt+FADER_ATTENTE_MAX_MS-Date.now());
+  fd.settle=setTimeout(()=>{
+    if((fd.sending||fd.next!==undefined)&&Date.now()<fd.releasedAt+FADER_ATTENTE_MAX_MS){ _faderSettle(idx); return; }
+    fd.held=false;
+    if(fd.remote!==undefined){ setFaderUI(idx,fd.remote); fd.remote=undefined; }
+  },Math.min(FADER_CALME_MS,reste));
+}
+function faderGrab(idx){ const fd=faderData[idx]; clearTimeout(fd.settle); fd.held=true; fd.releasedAt=0; fd.remote=undefined; fd.track.classList.add('dragging'); }
+function faderDrop(idx){ const fd=faderData[idx]; fd.releasedAt=Date.now(); fd.track.classList.remove('dragging'); _faderSettle(idx); }
+// Un seul envoi à la fois par fader : pendant qu'il part, seule la dernière
+// position est gardée. Un écran 120/240 Hz n'inonde plus le PC, et deux envois
+// ne peuvent plus se doubler en route.
+function sendFader(idx,value){
+  const fd=faderData[idx];
+  if(fd.sending){ fd.next=value; return; }
+  fd.sending=true;
+  // 1 s max : un envoi perdu (Wi-Fi coupé) ne doit pas bloquer le fader.
+  Promise.race([Promise.resolve(sendEvent({type:'fader',idx,value})),new Promise(r=>setTimeout(r,1000))]).then(()=>{
+    fd.sending=false;
+    if(fd.next!==undefined){ const v=fd.next; fd.next=undefined; sendFader(idx,v); }
+  });
+}
 faderData.forEach(({track},idx)=>{
-  let startY=null,startVal=null;
+  let startY=null,startVal=null,touchId=null;
   function calcVal(y){ const range=Math.max(track.clientHeight-THUMB_H,1); return Math.min(100,Math.max(0,startVal+Math.round(((startY-y)/range)*100))); }
-  function onMove(y){ const val=calcVal(y); setFaderUI(idx,val); sendEvent({type:'fader',idx,value:val}); }
+  function onMove(y){ const val=calcVal(y); if(val===faderData[idx].value) return; setFaderUI(idx,val); sendFader(idx,val); }
   track.addEventListener('touchstart',e=>{
-    e.preventDefault(); track.classList.add('dragging'); startY=e.touches[0].clientY; startVal=faderData[idx].value;
-    function tm(ev){ev.preventDefault();onMove(ev.touches[0].clientY);}
-    function te(){track.classList.remove('dragging');document.removeEventListener('touchmove',tm);document.removeEventListener('touchend',te);}
-    document.addEventListener('touchmove',tm,{passive:false}); document.addEventListener('touchend',te,{passive:false});
+    e.preventDefault(); if(touchId!==null) return;
+    // Suivre CE doigt : à deux faders en même temps, touches[0] est celui de l'autre.
+    const t0=e.changedTouches[0]; touchId=t0.identifier;
+    faderGrab(idx); startY=t0.clientY; startVal=faderData[idx].value;
+    const mien=ev=>[...ev.changedTouches].find(t=>t.identifier===touchId);
+    function tm(ev){ev.preventDefault(); const t=mien(ev); if(t) onMove(t.clientY);}
+    function te(ev){ if(!mien(ev)) return; touchId=null; faderDrop(idx);
+      document.removeEventListener('touchmove',tm);document.removeEventListener('touchend',te);document.removeEventListener('touchcancel',te);}
+    document.addEventListener('touchmove',tm,{passive:false}); document.addEventListener('touchend',te,{passive:false}); document.addEventListener('touchcancel',te);
   },{passive:false});
   track.addEventListener('mousedown',e=>{
-    track.classList.add('dragging'); startY=e.clientY; startVal=faderData[idx].value;
+    faderGrab(idx); startY=e.clientY; startVal=faderData[idx].value;
     function mm(ev){onMove(ev.clientY);}
-    function mu(){track.classList.remove('dragging');document.removeEventListener('mousemove',mm);document.removeEventListener('mouseup',mu);}
+    function mu(){faderDrop(idx);document.removeEventListener('mousemove',mm);document.removeEventListener('mouseup',mu);}
     document.addEventListener('mousemove',mm); document.addEventListener('mouseup',mu);
   });
 });
@@ -1862,7 +1902,7 @@ function _handleMsg(msg){
     if(t==='state'){
       const d=msg.data||{};
       Object.entries(d.pads||{}).forEach(([k,v])=>{const el=padEls[k];if(el)applyPadColor(el,v.color,v.bright);});
-      Object.entries(d.faders||{}).forEach(([k,v])=>setFaderUI(+k,v));
+      Object.entries(d.faders||{}).forEach(([k,v])=>setFaderRemote(+k,v));
       Object.entries(d.effects||{}).forEach(([k,v])=>{const el=effEls[+k];if(el)el.classList.toggle('on',v);});
       if(d.seq){buildSeqList(d.seq.items||[],d.seq.current_row??-1);updateSeqRow(d.seq.current_row??-1,d.seq.playing??false);}
       if(d.carts) d.carts.forEach((c,i)=>updateCart(i,c.title,c.state));
@@ -1874,7 +1914,7 @@ function _handleMsg(msg){
       requestAnimationFrame(refreshFaders);
     } else if(t==='surface'){applySurface(msg.data);}
     else if(t==='pad'){const el=padEls[`${msg.row}_${msg.col}`];if(el)applyPadColor(el,msg.color,msg.bright);}
-    else if(t==='fader'){setFaderUI(msg.idx,msg.value);}
+    else if(t==='fader'){setFaderRemote(msg.idx,msg.value);}
     else if(t==='effect'){const el=effEls[msg.row];if(el)el.classList.toggle('on',msg.active);}
     else if(t==='seq'){buildSeqList(msg.items||[],msg.current_row??-1);updateSeqRow(msg.current_row??-1,msg.playing??false);}
     else if(t==='seq_row'){updateSeqRow(msg.current_row??-1,msg.playing??false);}

@@ -23128,8 +23128,9 @@ class MainWindow(QMainWindow):
         if etype == "pad":
             self.on_midi_pad(ev["row"], ev["col"])
         elif etype == "fader":
-            # La tablette envoie 0-100, on_midi_fader attend 0-127
-            raw = int(ev["value"] / 100.0 * 127)
+            # La tablette envoie 0-100, on_midi_fader attend 0-127. Arrondi au-dessus :
+            # reconverti en 0-100, on retombe sur la valeur demandée (50 donnait 49).
+            raw = -int(-ev["value"] * 127 // 100)
             self.on_midi_fader(ev["idx"], raw)
         elif etype == "effect":
             # Col 8 = boutons effets
