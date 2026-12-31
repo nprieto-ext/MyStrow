@@ -223,7 +223,7 @@ from core import (
     spread_rank, SPREAD_MODES, channel_label, clear_effect_channels,
     projector_selection_keys, layer_selection_ranks, block_index, chase_slot,
     projector_track_key,
-    layer_frequency, random_wave, effect_dim_base_color,
+    layer_frequency, random_wave, effect_dim_base_color, is_colorless, white_display_color,
     position_preset_values, find_position_preset,
     apply_special_block, clear_special_blocks, ComboSansMolette,
     cw_slot_for_color, pan_angular_ratio, pt_shape_pan_ratio, rest_pantilt, layer_rec_centers, pan_tilt_ranges, normalize_channel_ranges,
@@ -662,7 +662,7 @@ def _apply_pantilt_meta(proj, src):
 _SCENE3D_META_FIELDS = (
     "pos_3d_x", "pos_3d_z", "fixture_height",
     "body_rotation", "rot3d_x", "rot3d_z",
-    "beam_gain", "beam_angle", "fixture_scale", "beam_mode",
+    "beam_gain", "beam_angle", "fixture_scale", "beam_mode", "white_tint",
 )
 
 
@@ -6299,6 +6299,24 @@ class MainWindow(SuperColumnMixin, QMainWindow):
         except Exception as e:
             print(f"Anti-veille: {e}")
 
+    def en_spectacle(self) -> bool:
+        """Quelque chose joue ou bouge : ce n'est pas le moment d'une pause de
+        100 ms (nettoyage_memoire). Dans le doute : vrai."""
+        try:
+            if any(p.playbackState() == QMediaPlayer.PlayingState
+                   for p in (self.player, self.cart_player)):
+                return True
+            for nom in ("tempo_timer", "timeline_playback_timer", "playback_timer",
+                        "recording_timer"):
+                t = getattr(self.seq, nom, None)
+                if t is not None and t.isActive():
+                    return True
+            # Pas active_memory_pads : rempli au lancement, même tout éteint.
+            return bool(self.active_effect or self.seq.live_btn.isChecked()
+                        or any(p.level > 0 for p in self.projectors))
+        except Exception:
+            return True
+
     def _allow_sleep(self):
         """Restaure le comportement de veille normal"""
         try:
@@ -6603,6 +6621,13 @@ class MainWindow(SuperColumnMixin, QMainWindow):
         about_menu.addAction(tr("mw_menu_tutorials"), self._open_tutorials)
         about_menu.addAction(tr("mw_menu_manual"), lambda: self._open_site_page("aide"))
         about_menu.addAction(tr("mw_menu_hardware"), self.show_gear)
+        import crash_report
+        import crash_ui
+        self._action_plantages = QAction(tr("crash_menu"), self, checkable=True)
+        self._action_plantages.setChecked(crash_report.accord() is True)
+        self._action_plantages.triggered.connect(
+            lambda oui: crash_ui.regler_depuis_menu(self, oui))
+        about_menu.addAction(self._action_plantages)
         import story_mystrow
         if story_mystrow.en_saison():
             about_menu.addAction("🎁  " + tr("story_intro_titre", annee=story_mystrow.ANNEE),
@@ -7603,7 +7628,9 @@ class MainWindow(SuperColumnMixin, QMainWindow):
 
         right = QSplitter(Qt.Vertical)
         right.setHandleWidth(2)
-        right.setMinimumWidth(240)
+        # Jamais plus étroit que la barre du plan de feu au complet, sinon le
+        # bouton DMX sort de la colonne dès qu'on sélectionne des lyres.
+        right.setMinimumWidth(max(240, self.plan_de_feu.toolbar_full_width() + 2))
         right.addWidget(plan_scroll)
         right.addWidget(self.color_picker_block)
         right.addWidget(self.video_frame)
@@ -7698,7 +7725,7 @@ class MainWindow(SuperColumnMixin, QMainWindow):
         total_w = self._main_split.width()
         if total_w > 0:
             akai_w = 370
-            right_w = max(260, int(total_w * 0.22))
+            right_w = max(260, self._right_splitter.minimumWidth(), int(total_w * 0.22))
             mid_w = total_w - akai_w - right_w
             if mid_w < 200:
                 mid_w = 200
@@ -7762,7 +7789,8 @@ class MainWindow(SuperColumnMixin, QMainWindow):
 
     def _bank_memory_slots(self):
         """Returns list of (fader_idx, mem_col) for all memory slots in current bank."""
-        return [(i, s["mem_col"]) for i, s in enumerate(self._fader_map) if s["type"] == "memory"]
+        return [(i, s["mem_col"]) for i, s in enumerate(self._fader_map)
+                if s["type"] == "memory" and "mem_col" in s]
 
     def _bank_pos_slots(self):
         """Returns list of (fader_idx, pos_col) for all position slots in current bank."""
@@ -8322,6 +8350,21 @@ class MainWindow(SuperColumnMixin, QMainWindow):
                     b.customContextMenuRequested.connect(
                         lambda pos, sr=r, btn=b:
                             self._show_super_context_menu(pos, sr, btn))
+                elif slot["type"] != "memory" or "mem_col" not in slot:
+                    # Type de colonne inconnu : config écrite par une version
+                    # plus récente. Colonne inerte plutôt qu'une exception, qui
+                    # laissait la grille à moitié vide et rendait la page (et
+                    # les flèches ◀ ▶) inaccessible. Le slot reste intact dans
+                    # la config : il revivra à la mise à jour.
+                    b = QPushButton()
+                    b.setFixedSize(28, 28)
+                    b.setStyleSheet(
+                        "QPushButton { background: #0e0e0e; border: 1px solid #1a1a1a; "
+                        "border-radius: 4px; }"
+                    )
+                    b.setEnabled(False)
+                    b.setProperty("base_color", QColor("#101010"))
+                    b.setProperty("color2", None)
                 else:  # memory
                     mem_col = slot["mem_col"]
                     b = QPushButton()
@@ -12521,7 +12564,7 @@ class MainWindow(SuperColumnMixin, QMainWindow):
             self.super_level = max(0, min(100, int(value)))
             return
 
-        if slot["type"] == "memory":
+        if slot["type"] == "memory" and "mem_col" in slot:
             mem_col = slot["mem_col"]
             # S'assurer que le niveau de ce fader est à jour avant le mix
             if index in self.faders:
@@ -19850,7 +19893,7 @@ class MainWindow(SuperColumnMixin, QMainWindow):
                         self._activate_video_pad(_VIDEO_ROWS[row][0])
                 elif slot["type"] == "super":
                     self._super_press(row)
-                else:
+                elif slot["type"] == "memory" and "mem_col" in slot:
                     # Memory pads individuels
                     mem_col = slot["mem_col"]
                     if self._mem_rec_mode or self.memories[mem_col][row] is not None:
@@ -22978,12 +23021,13 @@ class MainWindow(SuperColumnMixin, QMainWindow):
             ent = htp.get(id(p)) if htp else None
             if ent is not None and ent[0] > 0 and not p.muted:
                 # ent = (niveau, couleur d'affichage déjà pondérée[, couleur de base])
-                disp_col = QColor(ent[1]).name()
+                disp_col = (white_display_color(p, QColor(ent[1])) or QColor(ent[1])).name()
                 base_col = (QColor(ent[2]).name()
                             if len(ent) > 2 and ent[2] else disp_col)
                 lit = True
             else:
-                disp_col = p.color.name() if p.color else "#000000"
+                disp_col = ((white_display_color(p) or p.color).name()
+                            if p.color else "#000000")
                 base_col = p.base_color.name() if p.base_color else "#ffffff"
                 lit = (not p.muted) and p.level > 0 and disp_col != "#000000"
 
@@ -27535,6 +27579,68 @@ class MainWindow(SuperColumnMixin, QMainWindow):
                         _hint.setStyleSheet("color:#5e5e5e;font-size:9px;")
                         wl.addWidget(_hint)
 
+                # ── Teinte du blanc à l'écran (blinder, gradateur) ───────────
+                if ch_type in ("W", "Dim", "Dim2") and snap_idx is not None \
+                        and snap_idx < len(self.projectors) \
+                        and is_colorless(self.projectors[snap_idx]) \
+                        and self.projectors[snap_idx].fixture_type not in FX_MACHINE_TYPES:
+                    proj_wt = self.projectors[snap_idx]
+                    _SEPW = QFrame(); _SEPW.setFrameShape(QFrame.HLine)
+                    _SEPW.setStyleSheet("QFrame{color:#1e1e1e;margin:4px 0;}")
+                    wl.addWidget(_SEPW)
+                    _wt_title = QLabel(tr("mw_white_tint"))
+                    _wt_title.setAlignment(Qt.AlignCenter)
+                    _wt_title.setStyleSheet("color:#aaa;font-size:10px;font-weight:bold;")
+                    wl.addWidget(_wt_title)
+                    _wt_row = QHBoxLayout()
+                    _wt_row.setSpacing(5)
+                    from PySide6.QtWidgets import QButtonGroup
+                    _wt_grp = QButtonGroup(m)
+                    for _wt_val, _wt_key in (("", "mw_white_neutral"),
+                                             ("warm", "mw_white_warm"),
+                                             ("cold", "mw_white_cold")):
+                        _wt_b = QPushButton(tr(_wt_key))
+                        _wt_b.setCheckable(True)
+                        _wt_b.setChecked((getattr(proj_wt, 'white_tint', '') or '') == _wt_val)
+                        _wt_b.setStyleSheet(
+                            "QPushButton{background:#1a1a1a;color:#777;border:1px solid #252525;"
+                            "border-radius:5px;padding:4px 8px;font-size:10px;}"
+                            "QPushButton:checked{background:#0d2030;color:#00d4ff;"
+                            "border-color:#00d4ff55;}"
+                            "QPushButton:hover{border-color:#333;color:#aaa;}"
+                        )
+
+                        def _set_white(_=False, v=_wt_val, p=proj_wt):
+                            # Une barre à pixels = plusieurs projecteurs, un seul appareil.
+                            _mid = getattr(p, 'matrix_id', None)
+                            for q in self.projectors:
+                                if q is p or (_mid is not None
+                                              and getattr(q, 'matrix_id', None) == _mid):
+                                    q.white_tint = v
+                            _mark_dirty()
+                        _wt_b.clicked.connect(_set_white)
+                        _wt_grp.addButton(_wt_b)
+                        _wt_row.addWidget(_wt_b)
+                    wl.addLayout(_wt_row)
+
+                    def _white_to_same(_=False, p=proj_wt):
+                        for q in self.projectors:
+                            if (q.fixture_type == p.fixture_type
+                                    and list(q.dmx_profile) == list(p.dmx_profile)):
+                                q.white_tint = p.white_tint
+                        _mark_dirty()
+                    _wt_all = QPushButton(tr("mw_white_same"))
+                    _wt_all.setStyleSheet(
+                        "QPushButton{background:transparent;color:#777;border:none;"
+                        "font-size:10px;padding:3px;}QPushButton:hover{color:#00d4ff;}")
+                    _wt_all.clicked.connect(_white_to_same)
+                    wl.addWidget(_wt_all)
+                    _wt_hint = QLabel(tr("mw_white_tint_tip"))
+                    _wt_hint.setWordWrap(True)
+                    _wt_hint.setFixedWidth(200)
+                    _wt_hint.setStyleSheet("color:#5e5e5e;font-size:9px;")
+                    wl.addWidget(_wt_hint)
+
                 # ── Calibration ColorWheel / Gobo ────────────────────────────
                 _WHEEL_CH = {"ColorWheel", "Gobo1", "Gobo2"}
                 if ch_type in _WHEEL_CH and snap_idx is not None and snap_idx < len(self.projectors):
@@ -31703,6 +31809,7 @@ class MainWindow(SuperColumnMixin, QMainWindow):
             'beam_angle':      getattr(proj, 'beam_angle',  100.0),
             'fixture_scale':   getattr(proj, 'fixture_scale', 100.0),
             'beam_mode':       int(getattr(proj, 'beam_mode', 0) or 0),
+            'white_tint':      getattr(proj, 'white_tint', '') or '',
             'channel_defaults':   dict(getattr(proj, 'channel_defaults', {})),
             'channel_ranges':     normalize_channel_ranges(getattr(proj, 'channel_ranges', None)),
             # Convention d'obturateur inversée (0 = ouvert). Réglée par
@@ -31773,6 +31880,7 @@ class MainWindow(SuperColumnMixin, QMainWindow):
         # disparaître le corps de l'appareil.
         p.fixture_scale = float(fd.get('fixture_scale', 100.0) or 100.0)
         p.beam_mode     = 1 if fd.get('beam_mode') else 0
+        p.white_tint    = fd.get('white_tint') if fd.get('white_tint') in ('warm', 'cold') else ''
         if fd.get('fixture_type') in FX_MACHINE_TYPES:
             p.fan_speed = 0
         profile = fd.get('profile', list(DMX_PROFILES['RGBDS']))

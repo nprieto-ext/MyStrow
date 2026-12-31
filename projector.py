@@ -175,6 +175,9 @@ class Projector:
         # d'une lyre (la base de fixtures n'en dit rien) : c'est l'utilisateur
         # qui la choisit, colonne « Faisceau » du tableau 3D. Purement visuel.
         self.beam_mode    = 0
+        # Teinte d'un projecteur blanc a l'ecran : '' neutre, 'warm', 'cold'.
+        # Purement visuel aussi. Cf. `core.white_display_color`.
+        self.white_tint   = ''
         self._dmx_profile = []
 
     # ── Profil DMX ───────────────────────────────────────────────────────────
@@ -252,6 +255,8 @@ class Projector:
         forces = {t: self.forced_channel_value(t) for t in self.COLOR_CHANNEL_TYPES}
         if all(v is None for v in forces.values()):
             return None
+        if core.is_colorless(self):
+            return core.white_tinted(self, (forces["W"] or 0) / 255.0)
         base = getattr(self, 'color', None) or QColor(0, 0, 0)
         modele = {"R": base.red(), "G": base.green(), "B": base.blue(), "W": 0}
         v = {t: (forces[t] if forces[t] is not None else modele[t])

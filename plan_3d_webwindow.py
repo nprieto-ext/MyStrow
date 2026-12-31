@@ -26,7 +26,7 @@ from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtCore import (Qt, QTimer, QUrl, Signal, QObject, Slot, QEvent,
                             QRectF, QBuffer, QIODevice, QPointF, QSize)
 from PySide6.QtGui import QColor, QBrush, QPainter, QPen, QImage, QPolygonF, QFont
-from core import (ComboSansMolette, color_wheel_display_color,
+from core import (ComboSansMolette, color_wheel_display_color, white_display_color,
                   fixture_machine_kind,
                   emitted_brightness, fixture_projects_gobo, media_icon,
                   pan_tilt_ranges, fixture_motor_only)
@@ -267,6 +267,18 @@ _SCENE_PRESETS = {
         # tomberait devant l'écran.
         'cyc': False,
     },
+    'salle_reception': {
+        'label': tr("p3w3_salle_reception"),
+        # Décor dessiné par la page (`_makeSalleReception`) : murs clairs,
+        # plafond à caissons, plateau noir. Les faisceaux s'arrêtent sur les
+        # murs et le plafond (clé `salle` du preset côté page).
+        'trusses': [],
+        # Rails noirs à 5,5 m : on accroche dessous.
+        # ⚠️ Gabarit partagé avec `_makeSalleReception` : retoucher les deux.
+        'rig_height': 5.4,
+        # Mur du fond propre (z = 6,6).
+        'cyc': False,
+    },
     'sapin_noel': {
         'label': tr("p3w3_014"),
         # Décor dessiné par la page (`_makeSapinNoel`) : grand sapin stylisé
@@ -360,6 +372,16 @@ def _vignette_structure(code: str) -> dict:
             poutres.append([(x, 5.0, -5.45), (x, 5.0, 6.05)])
         ecrans.append([(-3.2, 0.8, 6.7), (3.2, 0.8, 6.7), (3.2, 4.4, 6.7), (-3.2, 4.4, 6.7)])
         sources = [(x, 5.0, z) for x in (-2.0, 2.0) for z in (-2.0, 1.5)]
+    elif code == 'salle_reception':
+        # Gabarit de `_makeSalleReception`. Croquis de secours.
+        x, y, zf, za = 7.8, 6.4, 6.2, -6.2
+        for z in (za, 0.0, zf):
+            poutres.append([(-x, y, z), (x, y, z)])
+        for xx in (-x, -x / 3, x / 3, x):
+            poutres.append([(xx, y, za), (xx, y, zf)])
+        pieds = [[(sg * x, 0.0, zf), (sg * x, y, zf)] for sg in (-1, 1)]
+        poutres.append([(-5.0, 0.5, 2.2), (5.0, 0.5, 2.2), (5.0, 0.5, 6.2), (-5.0, 0.5, 6.2), (-5.0, 0.5, 2.2)])
+        sources = [(xx, 5.4, 4.8) for xx in (-4.5, -1.5, 1.5, 4.5)]
     elif code == 'sapin_noel':
         # Gabarit de `_makeSapinNoel` : silhouette du sapin (pointe à 6,6 m,
         # rayon 2,7 m au pied, centré à z = 0,8) et son tronc.
@@ -3959,6 +3981,11 @@ class Plan3DWebWindow(QMainWindow):
                 if _cwc is not None:
                     r, g, b = _cwc.red(), _cwc.green(), _cwc.blue()
                     _roue = True
+            # Projecteur blanc (blinder…) : du blanc, comme en 2D.
+            if _repris is None and not _roue:
+                _blanc = white_display_color(p, col if ov is not None else None)
+                if _blanc is not None:
+                    r, g, b = _blanc.red(), _blanc.green(), _blanc.blue()
             # Strobe : bascule r/g/b à 0 sur la phase off
             spd = displayed_strobe_speed(p)
             if spd > 0:

@@ -43,6 +43,13 @@ if sys.platform == "darwin":
     except Exception:
         pass
 
+# Plantage de la session précédente : à lire AVANT d'ouvrir les logs (celui du
+# Mac repart de zéro). Puis les print() de l'exe Windows, perdus sans console.
+import crash_report
+if not (len(sys.argv) > 1 and sys.argv[1] == "--story-video"):
+    crash_report.recolter()
+    crash_report.ouvrir_journal()
+
 # Fix encodage console Windows (cp1252 ne supporte pas les emojis)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -186,7 +193,7 @@ if sys.platform == "darwin":
 # But : un crash NATIF (segfault Qt, plugin multimedia ffmpeg/WMF, driver audio,
 # décodage d'un .wav/.mp4 exotique…) ne laisse AUCUNE trace sur Windows sans
 # faulthandler. On écrit dans un log dédié, gardé ouvert toute la vie du process,
-# + un excepthook global pour les exceptions Python non rattrapées.
+# Exceptions Python et session morte : crash_report, juste après.
 # ------------------------------------------------------------------
 _CRASH_LOG_FILE = None
 if not (sys.platform == "darwin" and getattr(sys, "frozen", False)):
@@ -211,20 +218,13 @@ if not (sys.platform == "darwin" and getattr(sys, "frozen", False)):
         # Capture des crashs natifs (segfault, abort) avec pile C de tous les threads
         faulthandler.enable(file=_CRASH_LOG_FILE, all_threads=True)
 
-        # Capture des exceptions Python non rattrapées au niveau global
-        _prev_excepthook = sys.excepthook
-        def _log_excepthook(exc_type, exc_val, exc_tb):
-            try:
-                print("----- Exception Python non rattrapée -----",
-                      file=_CRASH_LOG_FILE, flush=True)
-                traceback.print_exception(exc_type, exc_val, exc_tb, file=_CRASH_LOG_FILE)
-                _CRASH_LOG_FILE.flush()
-            except Exception:
-                pass
-            _prev_excepthook(exc_type, exc_val, exc_tb)
-        sys.excepthook = _log_excepthook
     except Exception:
         pass
+
+
+# VERSION lue dans core après l'import de Qt : complétée plus bas.
+crash_report.demarrer(_CRASH_LOG_FILE or _MAC_LOG_FILE,
+                      getattr(_CRASH_LOG_FILE or _MAC_LOG_FILE, "name", ""))
 
 
 def _install_freeze_watchdog(app, delai_s=5):
@@ -388,6 +388,7 @@ import platform
 
 # Imports légers uniquement - tout ce qui est lourd est différé après le splash
 from core import APP_NAME, VERSION, MIDI_AVAILABLE, resource_path
+crash_report.definir_version(VERSION)
 from updater import SplashScreen, UpdateChecker, AkaiSplashEffect
 from i18n import tr
 
@@ -533,8 +534,17 @@ def main():
     from core import enable_high_res_timers, restore_timer_resolution
     enable_high_res_timers()
 
+    # Python ne détruit plus d'objets natifs à l'improviste (3 plantages le
+    # 28/12/2026). Repris plus bas par nettoyage_memoire, fenêtre affichée.
+    import gc
+    gc.disable()
+
     app = QApplication(sys.argv)
     app.aboutToQuit.connect(restore_timer_resolution)
+    app.aboutToQuit.connect(crash_report.fin_normale)
+    # Windows / macOS s'éteint : le processus est tué, ce n'est pas un plantage.
+    app.commitDataRequest.connect(lambda _m: crash_report.fin_normale(),
+                                  Qt.DirectConnection)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     _install_qt_translator(app)
@@ -553,6 +563,9 @@ def main():
     app.processEvents()
     start_time = time.time()
 
+    import crash_ui
+    crash_ui.avant_chargement(app, splash)
+
     # ------------------------------------------------------------------
     # IMPORTS LOURDS - différés pour que le splash soit visible immédiatement
     # ------------------------------------------------------------------
@@ -565,6 +578,7 @@ def main():
     except Exception as _import_err:
         import traceback as _tb
         _err_msg = _tb.format_exc()
+        crash_report.noter_fatal(_err_msg)
         # Ecrire dans le log
         try:
             from pathlib import Path as _Path
@@ -905,6 +919,9 @@ def main():
     # Armé seulement une fois la fenêtre affichée : le chargement (splash,
     # licence, MainWindow) bloque légitimement la boucle plusieurs secondes.
     _install_freeze_watchdog(app)
+    crash_ui.demarrer(window)
+    import nettoyage_memoire
+    window._nettoyeur = nettoyage_memoire.Nettoyeur(window, window.en_spectacle)
     sys.exit(app.exec())
 
 # ------------------------------------------------------------------
@@ -915,5 +932,6 @@ if __name__ == "__main__":
         main()
     except Exception as _e:
         _msg = traceback.format_exc()
+        crash_report.noter_fatal(_msg)
         _mac_fatal(tr("main3_050"), str(_e))
         sys.exit(1)

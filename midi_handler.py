@@ -406,6 +406,18 @@ class MIDIHandler(QObject):
         self.last_error = ""
         self.check_connection()
 
+    def _abandonner_ports(self):
+        """Ferme AVANT d'oublier. python-rtmidi ne ferme pas un port qu'on lâche :
+        le contrôleur continuait d'appeler une fonction déjà libérée."""
+        for port in (self.midi_in, self.midi_out):
+            if port is not None:
+                try:
+                    port.close_port()
+                except Exception:
+                    pass
+        self.midi_in  = None
+        self.midi_out = None
+
     def _close_extra_inputs(self):
         """Ferme les entrées secondaires ouvertes en parallèle."""
         for port in self._extra_ins:
@@ -645,8 +657,7 @@ class MIDIHandler(QObject):
 
         except Exception as e:
             print(f"❌ Erreur connexion contrôleur: {e}")
-            self.midi_in  = None
-            self.midi_out = None
+            self._abandonner_ports()
             self.controller_type = None
 
     # Alias rétrocompatibilité
@@ -698,8 +709,7 @@ class MIDIHandler(QObject):
                         return
             except Exception:
                 pass
-            self.midi_in  = None
-            self.midi_out = None
+            self._abandonner_ports()
 
         # Reconnexion silencieuse
         self.connect_controller()

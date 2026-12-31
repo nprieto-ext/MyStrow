@@ -5540,11 +5540,10 @@ class Sequencer(QFrame):
 
         from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QProgressBar
 
-        # Configurer l'IA
-        self.player_ui.audio_ai.set_dominant_color(color)
-
-        # Dialog de chargement
+        # Dialog de chargement. Modal : l'interface vit pendant le calcul, la
+        # playlist ne doit pas bouger sous `row`.
         loading = QDialog(self)
+        loading.setWindowModality(Qt.ApplicationModal)
         loading.setWindowTitle(tr("seq_ai_light"))
         loading.setFixedSize(320, 90)
         loading.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
@@ -5566,17 +5565,38 @@ class Sequencer(QFrame):
         loading.show()
         QApplication.processEvents()
 
-        # Lancer l'analyse
-        self.player_ui.audio_ai.analyze(filepath)
+        # Analyse hors du thread graphique (jusqu'à 9 s de gel, lumière comprise),
+        # sur une IA à part : celle du morceau en cours continue de l'éclairer.
+        import audio_calcul
+        from audio_ai import AudioColorAI
+        ia = AudioColorAI()
+        try:
+            audio_calcul.en_arriere_plan(lambda: ia.analyze(filepath))
+        except Exception as e:
+            print(f"IA Lumiere: analyse impossible: {e}")
+            return
+        finally:
+            loading.close()
+            loading.deleteLater()
 
         # Stocker les resultats
         self.ia_analysis[row] = {
-            "energy_map": list(self.player_ui.audio_ai.energy_map),
-            "beats": list(self.player_ui.audio_ai.beats),
+            "energy_map": list(ia.energy_map),
+            "beats": list(ia.beats),
         }
-        self._ia_loaded_row = row   # audio_ai porte maintenant CETTE ligne
 
-        loading.close()
+        # Un AUTRE morceau IA joue : ne pas lui voler son analyse, `play_row`
+        # chargera celle-ci au lancement de la ligne.
+        en_cours = self.current_row
+        if (en_cours != row and en_cours >= 0
+                and self.get_dmx_mode(en_cours) == "IA Lumiere"
+                and self.player_ui.player.playbackState() == QMediaPlayer.PlayingState):
+            return
+        live = self.player_ui.audio_ai
+        live.reset()
+        live.set_dominant_color(color)
+        live.load_analysis(self.ia_analysis[row])
+        self._ia_loaded_row = row   # audio_ai porte maintenant CETTE ligne
         print(f"IA Lumiere: analyse pre-calculee pour ligne {row}")
 
     def _on_color_indicator_clicked(self, row):

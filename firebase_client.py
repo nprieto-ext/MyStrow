@@ -52,6 +52,11 @@ _ASSISTANT_REPORT_URL = (
     f"https://us-central1-{FIREBASE_PROJECT_ID}.cloudfunctions.net/assistant_report"
 )
 
+# Rapports de plantage (crash_report.py), avec l'accord du client
+_CRASH_REPORT_URL = (
+    f"https://us-central1-{FIREBASE_PROJECT_ID}.cloudfunctions.net/crash_report"
+)
+
 # Cloud Function qui RENVOIE les identifiants (email + mot de passe) au client.
 _RESET_EMAIL_URL = (
     f"https://us-central1-{FIREBASE_PROJECT_ID}.cloudfunctions.net/send_reset_email"
@@ -907,6 +912,24 @@ def send_assistant_report(payload: dict, id_token: str) -> dict:
     if not result.get("ok"):
         raise Exception(result.get("error", "refusé"))
     return result
+
+
+def send_crash_report(payload: dict, id_token: str) -> int:
+    """Envoie un rapport de plantage. Retourne le code HTTP (0 = pas de réseau)."""
+    req = urllib.request.Request(
+        _CRASH_REPORT_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {id_token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15, context=_SSL_CTX) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, OSError):
+        return 0
 
 
 def send_fixture_request(payload: dict, id_token: str) -> str:

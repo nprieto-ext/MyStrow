@@ -26,7 +26,7 @@ _ACCENT = "#FFD60A"
 
 class BoitierCard(QDialog):
     activate = Signal(str)      # clic « Activer » (email saisi, ou "")
-    done = Signal(dict)         # réponse du serveur (émise depuis un thread)
+    reponse = Signal(dict)      # réponse du serveur (émise depuis un thread)
     connect_dmx = Signal()      # clic « Connecter le boîtier » (sans activer)
 
     def __init__(self, window, serial: str, months: int, ask: str,

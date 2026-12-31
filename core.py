@@ -72,7 +72,7 @@ AV_EXTENSIONS_FILTER = _ext_filter(tr("core3_001"), AUDIO_EXTENSIONS, VIDEO_EXTE
 
 # === CONFIGURATION GLOBALE ===
 APP_NAME = "MyStrow"
-VERSION = "3.2.29"
+VERSION = "3.2.30"
 
 # Période du timer d'envoi DMX, en millisecondes (25 ms = 40 fps).
 # Constante partagée et non valeur recopiée : le timer était relancé à 40 ms
@@ -1725,6 +1725,62 @@ def color_wheel_display_color(proj, brightness=None):
     return QColor(int(c.red() * br), int(c.green() * br), int(c.blue() * br))
 
 
+# Teintes d'AFFICHAGE d'un projecteur blanc (`Projector.white_tint`).
+WHITE_TINTS = {
+    "":     (255, 255, 255),   # neutre, par defaut
+    "warm": (255, 190, 110),
+    "cold": (205, 226, 255),
+}
+
+
+def is_colorless(proj) -> bool:
+    """True si la fixture a un W ou un Dim mais aucun moyen de faire une couleur."""
+    prof = set(getattr(proj, 'dmx_profile', None) or [])
+    if prof & {"R", "G", "B", "C", "M", "Y", "Lime", "ColorWheel"}:
+        return False
+    return bool(prof & {"W", "Dim", "Dim2"})
+
+
+def white_tinted(proj, value) -> QColor:
+    """Blanc de la fixture (neutre, chaud ou froid) a l'intensite `value` (0..1)."""
+    v = max(0.0, min(1.0, value))
+    t = WHITE_TINTS.get(getattr(proj, 'white_tint', '') or '', WHITE_TINTS[""])
+    return QColor(*(int(round(c * v)) for c in t))
+
+
+def white_display_color(proj, color=None):
+    """Couleur a AFFICHER d'un projecteur qui ne sait faire que du blanc.
+
+    Un blinder pose sur « bleu » s'affichait bleu alors qu'il sort du blanc
+    (client Maxime, 28/12/2026). L'intensite est celle que le moteur DMX envoie
+    VRAIMENT sur le canal W d'un profil sans RVB : la luminance de la couleur,
+    plus le boost blanc (cf. `ArtNetDMX`, branche "W").
+
+    `color` : couleur emise, niveau compris (defaut `proj.color`).
+    Renvoie None si la fixture n'est pas concernee, ou si elle ne sort pas de
+    blanc (noir, UV ou ambre seuls) : l'affichage suit alors son cours normal.
+
+    Un gradateur (Dim sans W) n'est concerne que si une teinte a ete choisie :
+    sa lampe peut porter une gelatine, on ne decrete pas qu'il est blanc.
+
+    ⚠️ Point UNIQUE : plan 2D, 3D et tablette passent tous ici.
+    """
+    if not is_colorless(proj):
+        return None
+    if 'W' in proj.dmx_profile:
+        c = color if color is not None else getattr(proj, 'color', None)
+        if c is None:
+            return None
+        v = (c.red() * 0.30 + c.green() * 0.59 + c.blue() * 0.11
+             + int(getattr(proj, 'white_boost', 0) or 0)) / 255.0
+    elif getattr(proj, 'white_tint', ''):
+        v = (emitted_brightness(proj) if color is None
+             else max(color.red(), color.green(), color.blue()) / 255.0)
+    else:
+        return None
+    return white_tinted(proj, v) if v > 0 else None
+
+
 def emitted_brightness(proj) -> float:
     """Luminosite REELLEMENT emise par la fixture, 0..1.
 
@@ -1803,7 +1859,7 @@ GOBO_SLOT_NAMES = (
     "Anneau",              #  2 - ex-slot 1           (DMX  32)
     "Logo MyStrow",        #  3 - nouveau             (DMX  48)
     "Étoile 4 branches",   #  4 - ex-slot 2           (DMX  64)
-    "Gouttes",             #  5 - nouveau             (DMX  80)
+    "Nuée de points",      #  5 - ex-« Gouttes »      (DMX  80)
     "Trois cercles",       #  6 - ex-slot 3           (DMX  96)
     "Feuillage",           #  7 - nouveau             (DMX 112)
     "Trois palmes",        #  8 - ex-slot 4           (DMX 128)

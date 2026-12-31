@@ -166,8 +166,11 @@ const VignetteShader = {
     varying vec2 vUv;
     void main(){
       vec4 c = texture2D(tDiffuse, vUv);
-      // Contraste doux autour du gris moyen
-      c.rgb = (c.rgb - 0.5) * uContrast + 0.5;
+      // Contraste doux autour du gris moyen (0,18 en lumière linéaire), en
+      // PUISSANCE. L'ancien (c - 0,5) × k + 0,5 retirait 0,03 partout : en
+      // linéaire, ça écrasait à zéro tout ce qui était sombre - salle noire,
+      // cernes autour des sources, ambiance à pousser à fond pour rien.
+      c.rgb = 0.18 * pow(max(c.rgb, 0.0) / 0.18, vec3(uContrast));
       // Vignette radiale
       vec2 d = vUv - 0.5;
       float v = smoothstep(0.85, 0.30, dot(d, d) * uStrength * 4.0);
@@ -193,14 +196,26 @@ const _fillLight = new THREE.DirectionalLight(0xb0c0e0, 0.35);
 _fillLight.position.set(0, 10, 4);
 scene.add(_fillLight);
 
+// Lumière RENVOYÉE par la salle : dans une vraie salle, les projecteurs
+// teintent les murs, le plafond et la structure. Une seule lumière, couleur et
+// force = moyenne de ce qui est allumé (cf. fin de updateScene) : coût nul.
+const _renvoi = new THREE.HemisphereLight(0x000000, 0x000000, 0);
+scene.add(_renvoi);
+window.renvoiGain = 1.0;   // 0 = désactivé
+
 // Ambiance salle - un seul point d'entrée pour les TROIS lumières d'ambiance.
 // Le curseur ne pilotait que l'AmbientLight : elle éclaire à plat, sature vite
 // et ne donne jamais l'impression d'une salle éclairée. En montant aussi
 // l'hémisphérique (dégradé haut/bas, qui « ouvre » le volume) et le
 // remplissage, le curseur devient réellement efficace sur toute sa course.
 // x = 1.0 reproduit exactement le réglage d'origine.
+// Décor à murs CLAIRS (`_salle`) : la course est compressée. Les autres décors
+// sont peints presque noir et supportent ×20 ; une salle blanche y serait cramée.
+let _ambDemandee = 1.0;
 window.setRoomAmbience = function (x) {
   x = Math.max(0, x);
+  _ambDemandee = x;
+  if (_salle) x = 0.24 * Math.pow(x, 0.35);
   window.ambLight.intensity = 2.0  * x;
   hemi.intensity            = 0.18 * x;
   _fillLight.intensity      = 0.35 * x;
@@ -241,8 +256,12 @@ const FLOOR_Z0 =  -9.0, FLOOR_Z1 = 13.0;
 // festival : invisibles. Les PAR s'en sortaient grâce à leur PointLight, les
 // barres n'éclairaient rien du tout.
 let _deck = null;
+// Salle fermée du décor courant ({x, z0, z1, y, renvoi}), posée par
+// `setScenePreset` (clé `salle`) : les faisceaux s'arrêtent sur ses murs et son
+// plafond, et y projettent leur tache et leur gobo. null = plein air.
+let _salle = null;
 function floorYAt(x, z) {
-  return (_deck && Math.abs(x) <= _deck.x && Math.abs(z) <= _deck.z) ? _deck.y : 0;
+  return (_deck && Math.abs(x) <= _deck.x && Math.abs(z - (_deck.zc || 0)) <= _deck.z) ? _deck.y : 0;
 }
 const FLOOR_W  = FLOOR_X1 - FLOOR_X0, FLOOR_D  = FLOOR_Z1 - FLOOR_Z0;
 const FLOOR_CX = (FLOOR_X0 + FLOOR_X1) / 2, FLOOR_CZ = (FLOOR_Z0 + FLOOR_Z1) / 2;
@@ -360,12 +379,24 @@ function buildTrusses(defs) {
 // (raymarching dans le volume du cône). C'est ce qui donne le cœur chaud, la
 // pénombre douce sur les bords et surtout l'éblouissement quand le faisceau
 // pointe vers la caméra - les trois choses qui manquaient.
+//
+// 26/12/2026 - refonte d'après une vidéo de vraies lyres à gobo : source
+// brûlante, rayons qui s'affinent en s'éloignant, croisements qui ne crament
+// plus. L'enveloppe est déformée ici pour épouser le faisceau UTILE (rayon de
+// lentille uR0, bord du gobo) : moins de fragments, tous utiles.
 const BEAM_VERT = `
+  uniform float uR0;
+  uniform float uGoboBlend;
+  uniform float uGoboScale;
   varying vec3 vObjPos;
   varying vec3 vWorldPos;
   void main() {
-    vObjPos = position;
-    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vec3 pos = position;
+    float l = length(pos.xz);
+    float lim = uGoboBlend > 0.0 ? min(1.0, 1.0 / uGoboScale) : 1.0;
+    if (l > 1e-4) pos.xz *= lim * (uR0 + (1.0 - uR0) * (0.5 - pos.y)) / l;
+    vObjPos = pos;
+    vec4 wp = modelMatrix * vec4(pos, 1.0);
     vWorldPos = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
@@ -392,6 +423,7 @@ const BEAM_FRAG = `
   uniform float     uGoboRot;
   uniform float     uGoboBlur;    // 0 = net, 1 = flou (canal Focus)
   uniform float     uGoboScale;   // enveloppe / rayon de la tache (cf. goboScaleFor)
+  uniform vec3      uGoboN;       // normale de la surface touchée (sol : +Y)
   uniform vec3      uGoboD;       // direction horizontale du jet (cf. goboThrowDir)
   // Fondu de l'extrémité (0 = bout net, 1 = s'éteint sur la fin du cône).
   // Un faisceau qui finit EN L'AIR (vers la salle, vers le haut) n'a rien sur
@@ -476,7 +508,7 @@ const BEAM_FRAG = `
   // diverger. gU = axe latéral de la tache, gV = axe du jet ramené
   // perpendiculaire au faisceau.
   void goboBasis(vec3 axis, out vec3 u, out vec3 v) {
-    u = vec3(-uGoboD.z, 0.0, uGoboD.x);
+    u = cross(uGoboD, uGoboN);
     v = normalize(uGoboD - axis * dot(uGoboD, axis));
   }
 
@@ -487,27 +519,40 @@ const BEAM_FRAG = `
     vec3 ro = (uInvModel * vec4(cameraPosition, 1.0)).xyz;  // caméra en espace objet
     vec3 rd = normalize(vObjPos - ro);
 
-    // Cône unité : apex en (0, 0.5, 0), rayon 1 en y = -0.5. Solide convexe,
-    // donc un rayon le traverse en un seul segment : entrée = face avant,
-    // sortie = face arrière. On choisit la borne selon la face rasterisée,
-    // ce qui évite de compter l'intégrale deux fois.
+    // Tronc de cône unité : rayon lim·uR0 en y = 0.5, lim en y = -0.5. Solide
+    // convexe : un rayon le traverse en un seul segment. On choisit la face
+    // rasterisée, ce qui évite de compter l'intégrale deux fois.
+    // Avec un gobo, rien ne passe au-delà du bord du motif : on s'y limite.
+    float lim  = uGoboBlend > 0.0 ? min(1.0, 1.0 / uGoboScale) : 1.0;
     float hCam = 0.5 - ro.y;
-    bool camInside = (hCam > 0.0 && hCam < 1.0 && length(ro.xz) < hCam);
+    bool camInside = (hCam > 0.0 && hCam < 1.0
+                      && length(ro.xz) < lim * (uR0 + (1.0 - uR0) * hCam));
+    if (camInside == gl_FrontFacing) discard;
 
-    float tFrag = length(vObjPos - ro);
-    float tStart, tEnd;
-    if (camInside) {
-      if (gl_FrontFacing) discard;    // la face arrière porte l'intégrale
-      tStart = 0.0;
-      tEnd   = tFrag;
-    } else {
-      if (!gl_FrontFacing) discard;   // la face avant porte l'intégrale
-      tStart = tFrag;
-      tEnd   = tFrag + 2.25;          // diamètre de la sphère englobante
-      if (abs(rd.y) > 1e-6) {         // resserre via la tranche y ∈ [-0.5, 0.5]
-        float ta = (0.5 - ro.y) / rd.y;
-        float tb = (-0.5 - ro.y) / rd.y;
-        tEnd = min(tEnd, max(ta, tb));
+    // Entrée et sortie ANALYTIQUES. Avant, seule la tranche en y bornait la
+    // sortie : vu de côté, l'essentiel des pas tombait hors du faisceau, d'où
+    // le grain tramé et les gobos bouillis. Ici tous les pas servent.
+    float tStart = 0.0, tEnd = 1e4;
+    if (abs(rd.y) > 1e-6) {
+      float ta = (0.5 - ro.y) / rd.y, tb = (-0.5 - ro.y) / rd.y;
+      tStart = max(0.0, min(ta, tb));
+      tEnd   = max(ta, tb);
+    } else if (hCam < 0.0 || hCam > 1.0) discard;
+    {
+      float a0 = lim * (uR0 + (1.0 - uR0) * hCam);
+      float a1 = -lim * (1.0 - uR0) * rd.y;
+      float A = dot(rd.xz, rd.xz) - a1 * a1;
+      float B = dot(ro.xz, rd.xz) - a0 * a1;
+      float C = dot(ro.xz, ro.xz) - a0 * a0;
+      float D = B * B - A * C;
+      if (abs(A) > 1e-7) {
+        if (D <= 0.0) { if (A > 0.0) discard; }
+        else {
+          float q = sqrt(D), r1 = (-B - q) / A, r2 = (-B + q) / A;
+          if (A > 0.0) { tStart = max(tStart, r1); tEnd = min(tEnd, r2); }
+          else if (a1 > 0.0) tStart = max(tStart, max(r1, r2));
+          else               tEnd   = min(tEnd,   min(r1, r2));
+        }
       }
     }
     if (tEnd <= tStart) discard;
@@ -516,12 +561,15 @@ const BEAM_FRAG = `
     float rW   = length(M * vec3(1.0, 0.0, 0.0));  // rayon de l'enveloppe, en mètres
     float o2w  = length(M * rd);                   // 1 unité objet → mètres
 
-    float dt  = (tEnd - tStart) / float(uSteps);
+    // Un gobo est plein de détails fins : un quart de pas en plus. (Le
+    // double a été essayé : 1,6 × plus lent pour un grain à peine plus fin.)
+    int   nPas = uGoboBlend > 0.0 ? min(48, uSteps + uSteps / 4) : uSteps;
+    float dt  = (tEnd - tStart) / float(nPas);
     float jit = ign(gl_FragCoord.xy) * dt;
     float acc = 0.0;
 
     for (int i = 0; i < 48; i++) {
-      if (i >= uSteps) break;
+      if (i >= nPas) break;
       float t = tStart + jit + float(i) * dt;
       if (t > tEnd) break;
       vec3 p = ro + rd * t;
@@ -538,6 +586,13 @@ const BEAM_FRAG = `
       float dens = exp(-rr * rr * uSharp)
                  + uCore * exp(-rr * rr * uSharp * 4.0);
       dens *= 0.25 + 0.75 * (1.0 - smoothstep(0.45, 1.0, rr));
+      // Avec un gobo, l'optique éclaire le motif presque uniformément : tous
+      // les rayons se valent, le profil gaussien noyait ceux du bord.
+      if (uGoboBlend > 0.0) {
+        float re = rr / lim;
+        dens = mix(dens, 0.62 * (1.0 - 0.40 * re * re)
+                         * (1.0 - smoothstep(0.94, 1.0, re)), uGoboBlend);
+      }
 
       // Masque gobo. rr donne la distance à l'axe (0 au centre, 1 au bord,
       // donc indépendante de la distance parcourue : le motif s'ouvre avec le
@@ -566,7 +621,7 @@ const BEAM_FRAG = `
           // du gobo sur TOUT le volume. L'approximation passe parce que le
           // faisceau en l'air est de toute façon lissé par l'intégration le
           // long du rayon - c'est au sol que la netteté se juge.
-          float e = 0.15 + uGoboBlur * 0.34;
+          float e = 0.10 + uGoboBlur * 0.39;
           dens *= mix(1.0, smoothstep(0.5 - e, 0.5 + e, gm), uGoboBlend);
         }
       }
@@ -608,7 +663,11 @@ const BEAM_FRAG = `
       // Absorption de la fumée + chute avec la distance parcourue
       float dist = h * lenW;
       dens *= exp(-uHaze * dist) / (1.0 + uFall * dist * dist);
-      dens *= smoothstep(0.0, 0.03, h);  // adoucit la sortie de lentille
+      // Le flux est CONSERVÉ : la même lumière traverse une section qui
+      // s'élargit, donc la densité chute avec le carré du rayon. Sans ça le
+      // faisceau était sombre à la lentille et cramé au bout, l'inverse du réel.
+      float rl = uR0 + (1.0 - uR0) * h;
+      dens *= 0.36 / (rl * (rl + 0.16));
       dens *= 1.0 - uEndFade * smoothstep(0.55, 1.0, h);
 
       acc += dens;
@@ -630,7 +689,27 @@ const BEAM_FRAG = `
     float hg0   = (1.0 - gg) / pow(1.0 + gg, 1.5);       // normalisé sur le profil à 90°
     float phase = clamp(hg / max(hg0, 1e-4), 0.35, 6.0);
 
-    gl_FragColor = vec4(uColor * acc * uAlpha * phase, 1.0);
+    // Épaule douce + fusion partielle (cf. makeBeamMat) : le cœur monte vers le
+    // blanc sans aplat, et deux faisceaux qui se croisent restent lisibles.
+    float k    = acc * uAlpha * phase;
+    float opa  = 1.0 - exp(-k * 0.85);
+    // La teinte est tenue jusqu'au bout (un rouge reste rouge) ; seul le cœur,
+    // près de la lentille, déborde et blanchit un peu, comme sur une caméra.
+    float chaud = smoothstep(1.0, 5.0, k);
+    float lum   = dot(uColor, vec3(0.30, 0.59, 0.11));
+    vec3  col   = mix(uColor, vec3(max(max(uColor.r, uColor.g), uColor.b)),
+                      0.45 * (0.25 + 0.75 * lum) * chaud) * opa * (1.0 + 2.2 * chaud);
+    gl_FragColor = vec4(max(col, 0.0), 0.5 * opa);
+    // Sans post-traitement (qualité Bas) : même rendu filmique que le reste.
+    // Sans effet dans le composer, où OutputPass s'en charge. L'écran n'ayant
+    // pas de marge au-dessus du blanc, la fusion y est franche (« écran »).
+    #ifdef TONE_MAPPING
+      gl_FragColor.a = 0.9 * opa;
+    #endif
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    // ±1/2 niveau de bruit : casse les bandes 8 bits des longs dégradés.
+    gl_FragColor.rgb = max(gl_FragColor.rgb + (ign(gl_FragCoord.yx + 17.0) - 0.5) / 400.0, 0.0);
   }
 `;
 
@@ -662,6 +741,7 @@ function makeBeamMat(alpha, opts) {
       uGoboRot:   { value: 0.0 },
       uGoboBlur:  { value: 0.0 },
       uGoboScale: { value: 2.0 },
+      uGoboN:     { value: new THREE.Vector3(0, 1, 0) },
       uGoboD:     { value: new THREE.Vector3(0, 0, -1) },
       uEndFade:   { value: 0.0 },
       uFogAmt:   { value: window.fogAmount },
@@ -675,7 +755,12 @@ function makeBeamMat(alpha, opts) {
     fragmentShader: BEAM_FRAG,
     transparent:    true,
     depthWrite:     false,
-    blending:       THREE.AdditiveBlending,
+    // Addition qui voile en partie ce qu'il y a derrière (dst·(1 − alpha)) :
+    // l'addition pure cramait tout en blanc dès trois faisceaux superposés.
+    blending:       THREE.CustomBlending,
+    blendEquation:  THREE.AddEquation,
+    blendSrc:       THREE.OneFactor,
+    blendDst:       THREE.OneMinusSrcAlphaFactor,
     side:           THREE.DoubleSide,   // requis : le shader trie via gl_FrontFacing
   });
   _beamMats.push(m);
@@ -758,18 +843,27 @@ const POOL_FRAG = `
     float soft  = 1.0 - smoothstep(0.12, 0.50, d);
     float hot   = 1.0 - smoothstep(0.0,  0.14, d);
     float alpha = uAlpha * (soft + hot * 0.8);
+    // Motif projeté : éclairé presque à plat jusqu'au bord, comme le faisceau.
+    alpha = mix(alpha, uAlpha * 1.25 * (1.0 - 1.2 * d * d) * (1.0 - smoothstep(0.48, 0.50, d)),
+                uGoboBlend);
     // Masque gobo avec rotation
     float c = cos(uGoboRot), s = sin(uGoboRot);
     vec2 uv0 = vUv - 0.5;
     vec2 uvR = vec2(c*uv0.x - s*uv0.y, s*uv0.x + c*uv0.y) + 0.5;
 
     float gm;
+    vec3  frange = vec3(0.0);
     if (uGoboBlur <= 0.002) {
       // NET. La texture est dessinée au canvas, donc anticrénelée : son bord
       // s'étale sur plusieurs texels et, étiré sur une tache de plusieurs
       // mètres, ça donne un motif mou. Le seuil raidit ce bord - c'est lui qui
       // fait la différence entre « un gobo » et « une vague tache plus sombre ».
       gm = smoothstep(0.35, 0.65, goboTap(uvR));
+      // Aberration chromatique : la lentille ne grossit pas le rouge et le
+      // bleu pareil, d'où le liseré jaune / bleu des vrais gobos.
+      vec2 q = uvR - 0.5;
+      frange = vec3(smoothstep(0.35, 0.65, goboTap(q * 1.008 + 0.5)), gm,
+                    smoothstep(0.35, 0.65, goboTap(q * 0.992 + 0.5))) - gm;
     } else {
       // FLOU : vraie moyenne spatiale. Élargir un seuil ne suffirait pas - la
       // texture ne vaut presque partout que 0 ou 1, un seuil ne toucherait donc
@@ -800,7 +894,12 @@ const POOL_FRAG = `
     }
 
     float goboMask = mix(1.0, gm, uGoboBlend);
-    gl_FragColor = vec4(uColor + hot*0.25, clamp(alpha * goboMask, 0.0, 1.0));
+    vec3  lit = (uColor + hot * 0.25 * (1.0 - uGoboBlend)) * alpha
+              * (vec3(goboMask) + frange * uGoboBlend);
+    lit = max(lit, 0.0) * 1.35;
+    gl_FragColor = vec4(lit, 0.45 * (1.0 - exp(-max(max(lit.r, lit.g), lit.b))));
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -818,7 +917,10 @@ function makePoolMat() {
     fragmentShader: POOL_FRAG,
     transparent:    true,
     depthWrite:     false,
-    blending:       THREE.AdditiveBlending,
+    blending:       THREE.CustomBlending,   // cf. makeBeamMat
+    blendEquation:  THREE.AddEquation,
+    blendSrc:       THREE.OneFactor,
+    blendDst:       THREE.OneMinusSrcAlphaFactor,
   });
 }
 
@@ -838,8 +940,10 @@ function makePoolMat() {
 function _createGoboTexture(slot) {
   const size = 256, cx = 128, cy = 128, r = 124;
   const cv  = document.createElement('canvas');
-  cv.width  = cv.height = size;
+  // Tracé en repère 256, texture en 512 : les petits points restent ronds au sol.
+  cv.width  = cv.height = size * 2;
   const ctx = cv.getContext('2d');
+  ctx.scale(2, 2);
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, size, size);
   ctx.fillStyle = '#fff';
   switch(slot) {
@@ -885,15 +989,15 @@ function _createGoboTexture(slot) {
       }
       ctx.closePath(); ctx.fill(); ctx.restore();
       break;
-    case 5: // Gouttes - pastilles de tailles franchement différentes
-      // Positions figées (pas de random) : la texture n'est créée qu'une fois au
-      // chargement, mais un motif tiré au sort changerait d'une session à
-      // l'autre et le même show ne se rejouerait pas à l'identique.
-      [[-0.45,-0.44,0.21],[ 0.26,-0.55,0.13],[ 0.56,-0.12,0.23],
-       [-0.63, 0.16,0.15],[ 0.04, 0.10,0.29],[-0.17, 0.63,0.19],
-       [ 0.49, 0.54,0.14],[-0.72,-0.14,0.09],[ 0.22,-0.18,0.08]]
-        .forEach(([ux,uy,ur])=>{
-          ctx.beginPath(); ctx.arc(cx+ux*r, cy+uy*r, ur*r, 0, Math.PI*2); ctx.fill(); });
+    case 5: // Nuée de points - 37 pastilles en spirale de tournesol
+      // Remplace « Gouttes » (26/12/2026). Formule figée, pas de tirage au
+      // sort, recopiée à l'identique dans `plan_de_feu._gobo_points()`.
+      for (let k = 0; k < 37; k++) {
+        const a = k * 2.399963, d = 0.90 * Math.sqrt((k + 0.5) / 37);
+        const p = 0.060 + 0.032 * ((k * 7) % 5) / 4;
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(a)*d*r, cy + Math.sin(a)*d*r, p*r, 0, Math.PI*2);
+        ctx.fill(); }
       break;
     case 6: // 3 cercles
       { const dr=r*0.28, of=r*0.52;
@@ -1775,7 +1879,9 @@ function _getObj(i) {
     emissiveIntensity:0, roughness:0.02, metalness:0.12,
   });
   const mhLens = new THREE.Mesh(new THREE.CircleGeometry(0.175, 32), mhLensMat);
-  mhLens.position.set(0, -0.248, 0);
+  // -0,254 et non -0,248 : la bague chrome est un cylindre FERMÉ dont le fond
+  // est à -0,252 - la lentille allumée était cachée derrière lui.
+  mhLens.position.set(0, -0.254, 0);
   mhLens.rotation.x = -Math.PI / 2;
   mhLens.userData.projoIndex = i;
   mhHGrp.add(mhLens);
@@ -2041,7 +2147,29 @@ function _clampT(o, d, lo, hi, t) {
 // d'arrivée et sa distance au bord du plancher, pour ne pas faire clignoter le
 // bout du faisceau au franchissement du bord.
 const ROOM_X0 = -30.0, ROOM_X1 = 30.0, ROOM_Z0 = -30.0;
+// Salle fermée : premier obstacle parmi plateau, sol, plafond et 4 murs.
+function _beamEndSalle(lx, ly, lz, bx, by, bz) {
+  const S = _salle;
+  let t = 60, n = null;
+  const test = (d, dist, nx, ny, nz) => {
+    if (d > 1e-6 && dist / d < t) { t = Math.max(0, dist / d); n = [nx, ny, nz]; }
+  };
+  test( bx, S.x - lx, -1, 0, 0);   test(-bx, lx + S.x,  1, 0, 0);
+  test( bz, S.z1 - lz, 0, 0, -1);  test(-bz, lz - S.z0, 0, 0, 1);
+  test( by, S.y - ly,  0, -1, 0);  test(-by, ly,        0, 1, 0);
+  if (_deck && by < -1e-6 && ly > _deck.y) {
+    const td = (ly - _deck.y) / -by;
+    if (td < t && floorYAt(lx + bx * td, lz + bz * td) > 0) { t = td; n = [0, 1, 0]; }
+  }
+  const sol = !!n && n[1] > 0;
+  return { fx: lx + bx * t, fy: ly + by * t + (sol ? 0.03 : 0), fz: lz + bz * t,
+           endFade: 0, hitsFloor: sol, mur: sol ? null : n };
+}
+
 function _beamEnd(lensX, lensY, lensZ, bx, by, bz, t) {
+  if (_salle && Math.abs(lensX) < _salle.x && lensY < _salle.y
+      && lensZ > _salle.z0 && lensZ < _salle.z1)
+    return _beamEndSalle(lensX, lensY, lensZ, bx, by, bz);
   t = Math.max(0, _clampT(lensX, bx, ROOM_X0, ROOM_X1,
                _clampT(lensY, by, 0.03, 14.5,
                _clampT(lensZ, bz, ROOM_Z0, FLOOR_Z1, t))));
@@ -2268,12 +2396,43 @@ function goboScaleFor(base_r, poolR) {
 }
 const _gThrow = new THREE.Vector3();
 
+// Même tache, sur un mur ou un plafond de normale `n`. T = jet ramené dans la
+// surface (l'équivalent du cap au sol), U = T × n l'axe latéral. Écrit aussi
+// uGoboD / uGoboN du faisceau : motif dans la fumée et sur le mur calés.
+const _mN = new THREE.Vector3(), _mT = new THREE.Vector3(), _mU = new THREE.Vector3();
+const _mM = new THREE.Matrix4();
+function murRepere(n, dx, dy, dz) {
+  _mN.set(n[0], n[1], n[2]);
+  _mT.set(dx, dy, dz).normalize();
+  const c = Math.abs(_mT.dot(_mN));
+  _mT.addScaledVector(_mN, -_mT.dot(_mN));
+  if (_mT.lengthSq() < 1e-6) _mT.set(0, n[1] ? 0 : -1, n[1] ? -1 : 0);
+  _mT.normalize();
+  _mU.crossVectors(_mT, _mN);
+  return c;                                      // cosinus d'incidence
+}
+function poseMur(mesh, x, y, z, cosI, r, e) {
+  mesh.position.set(x + _mN.x * e, y + _mN.y * e, z + _mN.z * e);
+  mesh.quaternion.setFromRotationMatrix(_mM.makeBasis(_mU, _mT, _mN));
+  mesh.scale.set(r, r / Math.max(0.25, cosI), r);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // updateScene - appelé depuis Python via runJavaScript
 // ─────────────────────────────────────────────────────────────────────────────
 // Buffers pré-alloués - évite ~600 allocations Color/s qui déclenchent le GC
 const _colBuf = new THREE.Color();
 const _briBuf = new THREE.Color();
+const _blanc  = new THREE.Color(1, 1, 1);
+// Couleur d'un projecteur → lumière linéaire. Écrite telle quelle, 255/160/0
+// sortait JAUNE au lieu d'orange et tout était délavé par rapport au plan 2D.
+// Seule la TEINTE est convertie : l'intensité portée par la couleur (fixtures
+// sans dimmer) garde son dosage.
+function _teinte(c, r, g, b) {
+  const m = Math.max(r, g, b);
+  if (m <= 1e-4) return c.setRGB(0, 0, 0);
+  return c.setRGB(r / m, g / m, b / m, THREE.SRGBColorSpace).multiplyScalar(m);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Laser
@@ -2322,7 +2481,7 @@ function _tickLasers(dt) {
     if (!o._lzSpin || !o._lzState || !o.lzRays || !o.lzRays.visible) continue;
     o._lzAng = ((o._lzAng || 0) + o._lzSpin * dt) % (Math.PI * 2);
     const st = o._lzState;
-    _colBuf.setRGB(st.r, st.g, st.b);
+    _teinte(_colBuf, st.r, st.g, st.b);
     _updateLaser(o, st.p, st.lvl);
   }
 }
@@ -2616,14 +2775,14 @@ function _barBeam(obj, p, cx, cz, hy, len, th, segs) {
     else       m.scale.set(base_r * 2.0 + segLen * 0.5, L, base_r * 1.2);
     m.visible = true;
     const u = m.material.uniforms;
-    u.uColor.value.setRGB(sg.r / 255, sg.g / 255, sg.b / 255);
+    _teinte(u.uColor.value, sg.r / 255, sg.g / 255, sg.b / 255);
     u.uSharp.value = 1.35;
     u.uCore.value  = 0.35;
     u.uEndFade.value = fade;
     u.uGoboBlend.value = 0.0;
     u.uGoboRot.value = 0.0;
     // Un peu moins dense qu'un PAR : la lumière d'une barre est étalée
-    u.uAlpha.value = 1.25 * sg.lvl * kA * window.beamGain * (p.beam_gain ?? 1.0);
+    u.uAlpha.value = 1.9 * sg.lvl * kA * window.beamGain * (p.beam_gain ?? 1.0);
   }
   _hideBarBeams(obj, used);
 }
@@ -2822,7 +2981,7 @@ window.updateScene = function(projectors, _anim) {
         const c = bx ? bx.cell / 0.16 : 1;
         obj.pxCell.scale.set(c, 0.25, bx && bx.isBar ? 0.6 : c);
       }
-      _colBuf.setRGB(p.r/255, p.g/255, p.b/255);
+      _teinte(_colBuf, p.r/255, p.g/255, p.b/255);
       obj.pxCell.material.color.copy(_colBuf).multiplyScalar(0.25);
       obj.pxCell.material.emissive.copy(_colBuf);
       // Pas d'aura autour des barres (réalisme, 04/11/26) : à 4,1 le bloom
@@ -2961,7 +3120,7 @@ window.updateScene = function(projectors, _anim) {
     const r = _isSel ? 1.0 : p.r/255,
           g = _isSel ? 1.0 : p.g/255,
           b = _isSel ? 1.0 : p.b/255;
-    _colBuf.setRGB(r, g, b);
+    _teinte(_colBuf, r, g, b);
     if (p.fixture_type === 'Laser') { _updateLaser(obj, p, lvl); continue; }
     _hideLaser(obj);
     const hy  = p.fixture_height ?? 7.0;
@@ -3109,8 +3268,12 @@ window.updateScene = function(projectors, _anim) {
       // rayon en trop coûte des fragments raymarchés au carré.
       orientCone(obj.cVol, lensX, lensY, lensZ, fx2, baseY, fz2, base_r * 2.0);
       const _bu = obj.cVol.material.uniforms;
-      obj.cVol.geometry = isBeamTube ? GEO_VOL_TUBE : GEO_VOL_CONE;
-      _bu.uR0.value = isBeamTube ? Math.min(1.0, _tubeR0 / (base_r * 2.0)) : 0.0;
+      // Le faisceau sort d'une LENTILLE, pas d'un point : même un spot a un
+      // rayon de départ. Une seule géométrie, BEAM_VERT lui donne son profil.
+      obj.cVol.geometry = GEO_VOL_TUBE;
+      const _r0 = isBeamTube ? _tubeR0
+                : (isWash ? 0.17 : 0.15) * (p.fixture_scale ?? 1.0);
+      _bu.uR0.value = Math.min(isBeamTube ? 1.0 : 0.6, _r0 / (base_r * 2.0));
       _bu.uColor.value.copy(_colBuf);
       // Un wash est une nappe large sans cœur défini ; une lyre est un
       // faisceau serré avec un cœur très chaud. Le zoom resserre le profil
@@ -3126,7 +3289,7 @@ window.updateScene = function(projectors, _anim) {
       // à 50 %, un faisceau à 35 % posé sur une tache à 50 %, qui ne se
       // rejoignent plus au sol. Le zoom garde son dosage d'origine.
       _bu.uSharp.value = (isWash ? 1.35 : 4.40) / Math.max(0.35, _zoomF);
-      _bu.uCore.value  = isWash ? 0.35 : 2.20;
+      _bu.uCore.value  = isWash ? 0.35 : 0.80;
       // Beam : profil plus plein - le tube est lumineux sur toute sa largeur,
       // et non un fil brillant au centre d'un cône.
       if (isBeamTube) { _bu.uSharp.value = 1.4; _bu.uCore.value = 0.6; }
@@ -3151,9 +3314,22 @@ window.updateScene = function(projectors, _anim) {
       } else {
       obj.lensGlow.visible = true;
       obj.lensGlow.position.set(lensX, lensY, lensZ);
-      obj.lensGlow.scale.setScalar((0.30 + 0.85 * lvl) * (isWash ? 1.25 : 1.0) * bs);
-      obj.lensGlow.material.color.copy(_colBuf);
-      obj.lensGlow.material.opacity = Math.min(1.0, (0.35 + 0.65 * lvl) * lvl * window.glowGain);
+      // Une lentille n'éblouit que si elle regarde l'œil : discrète de côté,
+      // éclatante quand le faisceau vient vers la caméra.
+      const _cx = camera.position.x - lensX, _cy = camera.position.y - lensY,
+            _cz = camera.position.z - lensZ;
+      const _face = Math.max(0, (_cx * bf.bx + _cy * bf.by + _cz * bf.bz)
+                                / Math.max(1e-3, Math.hypot(_cx, _cy, _cz)));
+      const _ebl = Math.pow(_face, 3);
+      // Avancé vers l'œil : posé sur la lentille, le halo était tranché net
+      // par le corps de l'appareil.
+      const _av = 0.30 / Math.max(0.6, Math.hypot(_cx, _cy, _cz));
+      obj.lensGlow.position.set(lensX + _cx * _av, lensY + _cy * _av, lensZ + _cz * _av);
+      obj.lensGlow.scale.setScalar((0.30 + 0.75 * lvl) * (0.8 + 0.8 * _ebl) * bs);
+      // Cœur presque blanc : la source est toujours plus chaude que sa teinte.
+      obj.lensGlow.material.color.copy(_colBuf).lerp(_blanc, 0.35 + 0.35 * _ebl);
+      obj.lensGlow.material.opacity = Math.min(1.0, (0.45 + 0.55 * lvl) * lvl
+                                               * (0.35 + 0.65 * _ebl) * window.glowGain);
       if (_isSel) obj._selG = obj.lensGlow.material.opacity;
       }
 
@@ -3206,12 +3382,21 @@ window.updateScene = function(projectors, _anim) {
       // Repère et échelle du gobo, communs au volume et à la tache.
       const poolR = base_r * 1.15 * Math.sqrt(Math.max(0.35, _zoomF));
       goboThrowDir(_gThrow, lensX, lensZ, fx2, fz2);
-      _bu.uGoboD.value.copy(_gThrow);
+      if (bf.mur) {
+        murRepere(bf.mur, fx2 - lensX, baseY - lensY, fz2 - lensZ);
+        _bu.uGoboD.value.copy(_mT);
+        _bu.uGoboN.value.copy(_mN);
+      } else {
+        _bu.uGoboD.value.copy(_gThrow);
+        _bu.uGoboN.value.set(0, 1, 0);
+      }
       _bu.uGoboScale.value = goboScaleFor(base_r, poolR);
       const _ddx = fx2 - lensX, _ddy = baseY - lensY, _ddz = fz2 - lensZ;
-      const cosI = Math.abs(_ddy) / Math.max(1e-3, Math.sqrt(_ddx*_ddx + _ddy*_ddy + _ddz*_ddz));
+      const _dirL = Math.max(1e-3, Math.sqrt(_ddx*_ddx + _ddy*_ddy + _ddz*_ddz));
+      const cosI = Math.abs(bf.mur ? _ddx * bf.mur[0] + _ddy * bf.mur[1] + _ddz * bf.mur[2]
+                                   : _ddy) / _dirL;
 
-      if (hitsFloor) {
+      if (hitsFloor || bf.mur) {
         // Tache principale au sol (avec gobo)
         // Wash : nappe au sol plus large et plus douce qu'un spot de lyre
         // La tache suit l'ouverture : un faisceau resserré qui garderait une
@@ -3232,6 +3417,7 @@ window.updateScene = function(projectors, _anim) {
         // (poolR : calculé plus haut, partagé avec l'échelle du gobo)
         obj.pool.position.set(fx2, floorYAt(fx2, fz2) + 0.02, fz2);
         poseFloorPool(obj.pool, _gThrow, cosI, poolR);
+        if (bf.mur) poseMur(obj.pool, fx2, baseY, fz2, cosI, poolR, 0.02);
         obj.pool.material.uniforms.uColor.value.copy(_colBuf);
         obj.pool.material.uniforms.uAlpha.value = (isWash ? 0.52 : 0.70) * lvl;
         if (_isSel) obj._selP = obj.pool.material.uniforms.uAlpha.value;
@@ -3251,6 +3437,7 @@ window.updateScene = function(projectors, _anim) {
         // être : la pénombre juste autour de la tache.
         obj.halo.position.set(fx2, floorYAt(fx2, fz2) + 0.015, fz2);
         poseFloorPool(obj.halo, _gThrow, cosI, poolR * 1.7);
+        if (bf.mur) poseMur(obj.halo, fx2, baseY, fz2, cosI, poolR * 1.7, 0.015);
         obj.halo.material.uniforms.uColor.value.copy(_colBuf);
         obj.halo.material.uniforms.uAlpha.value = 0.15 * lvl * window.glowGain;
         obj.halo.visible = true;
@@ -3258,7 +3445,8 @@ window.updateScene = function(projectors, _anim) {
         // Point light au sol
         obj.ptLight.color.copy(_colBuf);
         obj.ptLight.intensity = lvl * 4.5;
-        obj.ptLight.position.set(fx2, 0.4, fz2);
+        if (bf.mur) obj.ptLight.position.set(fx2 + _mN.x, baseY + _mN.y, fz2 + _mN.z);
+        else        obj.ptLight.position.set(fx2, fy + 0.4, fz2);
       } else {
         // Faisceau montant - pas de tache au sol
         obj.pool.visible = false;
@@ -3285,6 +3473,7 @@ window.updateScene = function(projectors, _anim) {
         cosI,
         goingUp,
         hitsFloor,
+        mur: bf.mur || null,
         prism:    (p.prism || 0) > 0,
         prismV:   (p.prism_rotation || 0),
         goboRotV,
@@ -3302,6 +3491,28 @@ window.updateScene = function(projectors, _anim) {
 
   // Masquer les slots inutilisés
   if (_anim) return;
+  // Lumière renvoyée par la salle (cf. _renvoi). Saturation douce : 40 projos
+  // à fond n'éclairent pas la salle dix fois plus que 4.
+  {
+    let sr = 0, sg = 0, sb = 0;
+    for (const q of projectors) {
+      if (q.machine || q.fixture_type === 'Laser') continue;
+      const w = Math.max(0, Math.min(1, (q.level || 0) / 100)) / 255
+              * Math.min(1, q.beam_gain ?? 1)
+              / (q.is_pixel ? Math.max(1, (_pxCount[q.matrix_id] || 1) / 1.6) : 1);
+      sr += q.r * w; sg += q.g * w; sb += q.b * w;
+    }
+    const mx = Math.max(sr, sg, sb);
+    _renvoi.intensity = 2.4 * (1 - Math.exp(-mx / 6)) * window.renvoiGain
+                      * (_salle ? _salle.renvoi : 1);
+    if (mx > 1e-3) {
+      _teinte(_renvoi.color, sr / mx, sg / mx, sb / mx);
+      _renvoi.groundColor.copy(_renvoi.color);
+      // Salle : la lumière rebondit surtout du sol vers le plafond - c'est cet
+      // écart haut / bas qui dessine les reliefs.
+      if (_salle) _renvoi.color.multiplyScalar(0.3);
+    }
+  }
   for (let i = projectors.length; i < _objs.length; i++) {
     const o = _objs[i];
     o.cVol.visible  = o.lensGlow.visible =
@@ -3506,7 +3717,7 @@ function _orientPrism(obj, t) {
   obj.cVol.visible = false;
   obj.pool.visible = false;
 
-  _fxColBuf.setRGB(s.col[0], s.col[1], s.col[2]);
+  _teinte(_fxColBuf, s.col[0], s.col[1], s.col[2]);
   const pspd = (s.prismV / 255) * 2.2;              // rad/s - 0 = split fixe (comme une vraie lyre)
   const ang  = t * pspd;
 
@@ -3521,9 +3732,16 @@ function _orientPrism(obj, t) {
 
   for (let k = 0; k < PRISM_FACETS; k++) {
     const a  = ang + k * (2 * Math.PI / PRISM_FACETS);
-    const bx = s.fx + Math.cos(a) * R;
-    const bz = s.fz + Math.sin(a) * R;
-    orientCone(pm0[k], s.lensX, s.lensY, s.lensZ, bx, s.baseY, bz, s.base_r * 2.0);
+    let bx = s.fx + Math.cos(a) * R, by = s.baseY, bz = s.fz + Math.sin(a) * R;
+    if (s.mur) {
+      // Copies écartées DANS le plan du mur, pas à l'horizontale
+      murRepere(s.mur, s.fx - s.lensX, s.baseY - s.lensY, s.fz - s.lensZ);
+      const ca = Math.cos(a) * R, sa = Math.sin(a) * R;
+      bx = s.fx    + _mU.x * ca + _mT.x * sa;
+      by = s.baseY + _mU.y * ca + _mT.y * sa;
+      bz = s.fz    + _mU.z * ca + _mT.z * sa;
+    }
+    orientCone(pm0[k], s.lensX, s.lensY, s.lensZ, bx, by, bz, s.base_r * 2.0);
     const _pu = pm0[k].material.uniforms;
     _pu.uColor.value.copy(_fxColBuf);
     // Copie conforme du faisceau d'origine : même profil (donc même zoom, même
@@ -3547,17 +3765,19 @@ function _orientPrism(obj, t) {
     // Repère gobo de CETTE copie : son jet est légèrement dévié, sa tache
     // aussi - les deux doivent partager la même direction.
     goboThrowDir(_gThrow, s.lensX, s.lensZ, bx, bz);
-    _pu.uGoboD.value.copy(_gThrow);
+    _pu.uGoboD.value.copy(s.mur ? _mT : _gThrow);
+    if (s.mur) _pu.uGoboN.value.copy(_mN); else _pu.uGoboN.value.set(0, 1, 0);
     // Chaque facette reçoit une fraction du flux. Pas 1/3 strict : l'œil (et
     // le rendu HDR + bloom) écraserait trois faisceaux à 33 %, alors qu'un
     // prisme réel reste très lisible sur scène.
-    _pu.uAlpha.value = _centerAlpha * 0.62;
+    _pu.uAlpha.value = _centerAlpha * 0.45;
     pm0[k].visible = true;
 
-    if (s.hitsFloor) {
+    if (s.hitsFloor || s.mur) {
       const _ppu = pp0[k].material.uniforms;
       pp0[k].position.set(bx, floorYAt(bx, bz) + 0.02, bz);
       poseFloorPool(pp0[k], _gThrow, s.cosI, s.poolR);   // une copie a la taille de l'original
+      if (s.mur) poseMur(pp0[k], bx, by, bz, s.cosI, s.poolR, 0.02);
       _ppu.uColor.value.copy(_fxColBuf);
       _ppu.uAlpha.value = _centerPoolA * 0.62;
       _ppu.uGoboTex.value   = _mp.uGoboTex.value;
@@ -4811,6 +5031,136 @@ function _makeConference() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Salle de réception - murs clairs, plafond à caissons
+// ─────────────────────────────────────────────────────────────────────────────
+// D'après une vidéo de prestation (26/12/2026). Tout y est CLAIR, exprès : ce
+// sont les projecteurs qui colorent la salle (cf. `_salle` et `_renvoi`).
+function _makeSalleReception() {
+  const g = new THREE.Group();
+  const mat = (c, r, m, extra = {}) =>
+    new THREE.MeshStandardMaterial({ color:c, roughness:r, metalness:m, ...extra });
+  const X = 7.8, Z0 = -13.0, Z1 = 6.6, YB = 6.4, YH = 6.75;   // YB / YH : bas des poutres, fond des caissons
+  const L = Z1 - Z0, ZC = (Z0 + Z1) / 2;
+  const enduit  = mat(0x756e66, 0.95, 0.0);
+  const moulure = mat(0x958d83, 0.85, 0.0);
+  const noir    = mat(0x0b0b0d, 0.8, 0.1);
+
+  // Barres → InstancedMesh par matériau : quelques draw calls pour tout le décor
+  const cube = new THREE.BoxGeometry(1, 1, 1);
+  const lot = (blocs, mt) => {                    // [x, y, z, lx, ly, lz]
+    const im = new THREE.InstancedMesh(cube, mt, blocs.length), m = new THREE.Matrix4();
+    blocs.forEach(([x, y, z, a, b, c], i) =>
+      im.setMatrixAt(i, m.makeScale(a, b, c).setPosition(x, y, z)));
+    im.frustumCulled = false;
+    g.add(im); return im;
+  };
+
+  // ── Sol : cubes en losanges, comme un vieux carrelage ──
+  const cv = document.createElement('canvas'); cv.width = 222; cv.height = 384;
+  const c2 = cv.getContext('2d'), a = 74, h = 64;     // hexagones de côté 74 px
+  const hexa = (cx, cy) => {
+    const P = k => [cx + a * Math.cos(k * Math.PI / 3), cy + a * Math.sin(k * Math.PI / 3)];
+    ['#6a6058', '#3d3a3a', '#4f4a47'].forEach((col, k) => {
+      const [A, B, C] = [P(2 * k), P(2 * k + 1), P(2 * k + 2)];
+      c2.beginPath(); c2.moveTo(cx, cy); c2.lineTo(...A); c2.lineTo(...B); c2.lineTo(...C);
+      c2.closePath(); c2.fillStyle = col; c2.fill();
+      c2.strokeStyle = '#1d1b1b'; c2.lineWidth = 3; c2.stroke();
+    });
+  };
+  for (let i = -1; i <= 3; i++) for (let j = -1; j <= 4; j++)
+    hexa(i * a * 1.5, j * h * 2 + (i & 1 ? h : 0));
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2 * X / 0.9, L / 1.56);
+  tex.anisotropy = 8;
+  const sol = new THREE.Mesh(new THREE.PlaneGeometry(2 * X, L), mat(0xffffff, 0.75, 0.0, { map:tex }));
+  sol.rotation.x = -Math.PI / 2; sol.position.set(0, 0.011, ZC);
+  g.add(sol);
+
+  // ── Murs : faces simples vers l'INTÉRIEUR, invisibles vues de dehors ──
+  const mur = (w, x, z, ry) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, YH), enduit);
+    m.position.set(x, YH / 2, z); m.rotation.y = ry; g.add(m);
+  };
+  mur(2 * X, 0, Z1, Math.PI); mur(2 * X, 0, Z0, 0);
+  mur(L, X, ZC, -Math.PI / 2); mur(L, -X, ZC, Math.PI / 2);
+  // Pilastres, cimaises et cadres moulurés. Fond seul ici.
+  const m1 = [];
+  for (let x = -7.2; x <= 7.21; x += 2.88) m1.push([x, 3.0, Z1 - 0.07, 0.42, 6.0, 0.14], [x, 5.75, Z1 - 0.1, 0.6, 0.22, 0.2]);
+  m1.push([0, 6.1, Z1 - 0.12, 2 * X, 0.28, 0.24], [0, 1.0, Z1 - 0.04, 2 * X, 0.09, 0.08]);
+  for (let x = -5.76; x <= 5.77; x += 2.88) {
+    for (const y of [1.45, 5.25]) m1.push([x, y, Z1 - 0.02, 1.8, 0.07, 0.04]);
+    for (const e of [-0.9, 0.9])  m1.push([x + e, 3.35, Z1 - 0.02, 0.07, 3.87, 0.04]);
+  }
+  // Murs latéraux : reliefs PLATS tournés vers l'intérieur, invisibles de
+  // dehors - en boîtes, ils bouchaient la vue CÔTÉ.
+  const plat = new THREE.PlaneGeometry(1, 1), lat = [[6.1, ZC, 0.2, L, 0.05], [1.0, ZC, 0.08, L, 0.03]];
+  for (let z = Z0 + 1.6; z < Z1; z += 2.8) lat.push([3.0, z, 6.0, 0.4, 0.04]);
+  for (const sg of [-1, 1]) {
+    const im = new THREE.InstancedMesh(plat, moulure, lat.length), o = new THREE.Object3D();
+    o.rotation.y = -sg * Math.PI / 2;
+    lat.forEach(([y, z, ht, lg, e], k) => {
+      o.position.set(sg * (X - e), y, z); o.scale.set(lg, ht, 1);
+      o.updateMatrix(); im.setMatrixAt(k, o.matrix);
+    });
+    im.frustumCulled = false; g.add(im);
+  }
+  lot(m1, moulure);
+
+  // ── Plafond à caissons ; s'efface quand la caméra passe au-dessus ──
+  const plaf = mat(0x57514b, 0.95, 0.0, { transparent:true });
+  const pout = mat(0x958d83, 0.9, 0.0, { transparent:true });
+  // Ombre portée peinte : l'éclairage d'ambiance est uniforme, sans elle les
+  // caissons n'ont aucun relief.
+  const ress = mat(0x746c63, 0.9, 0.0, { transparent:true });
+  const fond = new THREE.Mesh(new THREE.PlaneGeometry(2 * X, L), plaf);
+  fond.rotation.x = Math.PI / 2; fond.position.set(0, YH, ZC); g.add(fond);
+  const NX = 6, NZ = 8, PX = 2 * X / NX, PZ = L / NZ, m2 = [];
+  const hP = YH - YB, yP = YB + hP / 2, m3 = [];
+  for (let i = 0; i <= NX; i++) m2.push([-X + i * PX, yP, ZC, 0.42, hP, L]);
+  for (let j = 0; j <= NZ; j++) m2.push([0, yP - 0.004, Z0 + j * PZ, 2 * X, hP, 0.42]);
+  // Ressaut intérieur de chaque caisson
+  for (let i = 0; i < NX; i++) for (let j = 0; j < NZ; j++) {
+    const cx = -X + (i + 0.5) * PX, cz = Z0 + (j + 0.5) * PZ, y = YH - 0.06;
+    const ax = PX / 2 - 0.29, az = PZ / 2 - 0.29;
+    for (const e of [-1, 1]) m3.push([cx + e * ax, y, cz, 0.16, 0.12, 2 * az + 0.16], [cx, y, cz + e * az, 2 * ax, 0.12, 0.16]);
+  }
+  const poutres = lot(m2, pout), ressauts = lot(m3, ress);
+  // Rosaces : un cœur et huit pétales
+  const petale = new THREE.SphereGeometry(1, 10, 6), rosaces = [];
+  for (let i = 0; i < NX; i++) for (let j = 0; j < NZ; j++) {
+    const cx = -X + (i + 0.5) * PX, cz = Z0 + (j + 0.5) * PZ;
+    rosaces.push([cx, cz, 0, 0.13, 0.10, 0.13]);
+    for (let k = 0; k < 8; k++) {
+      const t = k * Math.PI / 4;
+      rosaces.push([cx + 0.30 * Math.cos(t), cz + 0.30 * Math.sin(t), -t, 0.17, 0.06, 0.09]);
+    }
+  }
+  const ros = new THREE.InstancedMesh(petale, pout, rosaces.length), o3 = new THREE.Object3D();
+  rosaces.forEach(([x, z, r, sx, sy, sz], i) => {
+    o3.position.set(x, YH - 0.02, z); o3.rotation.y = r; o3.scale.set(sx, sy, sz);
+    o3.updateMatrix(); ros.setMatrixAt(i, o3.matrix);
+  });
+  ros.frustumCulled = false; g.add(ros);
+  const fondu = (_r, _s, cam) => {
+    const k = THREE.MathUtils.clamp((cam.position.y - YB) / 0.4, 0, 1);
+    for (const mt of [plaf, pout, ress]) { mt.opacity = 1 - k; mt.depthWrite = k < 0.05; }
+  };
+  // Dessinés avant les faisceaux (transparents eux aussi), sinon ils les effacent
+  for (const m of [fond, poutres, ressauts, ros]) { m.renderOrder = -5; m.onBeforeRender = fondu; }
+
+  // ── Plateau noir et rails d'accroche (rig_height 5,4) ──
+  const n1 = [[0, 0.25, 4.2, 10.0, 0.5, 4.0]];
+  for (const z of [-3.5, 0.5, 4.8]) {
+    n1.push([0, 5.5, z, 14.0, 0.09, 0.09]);
+    for (const x of [-6, -2, 2, 6]) n1.push([x, 5.95, z, 0.02, 0.9, 0.02]);
+  }
+  lot(n1, noir);
+  return g;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Sapin de Noël - grand sapin stylisé vert foncé
 // ─────────────────────────────────────────────────────────────────────────────
 // D'après `sapin de noel.png` fourni par l'utilisateur : branches en lames
@@ -4961,6 +5311,16 @@ const SCENE_PRESETS = {
     trusses: [],
     buildProps() { _propsGrp.add(_makeConference()); }
   },
+  salle_reception: {
+    screen: null,
+    // Gabarit de `_makeSalleReception` : murs à ±7,8 m, plafond bas des
+    // caissons à 6,4 m, plateau de 10 × 4 m sur 0,5 m au fond.
+    salle: { x: 7.8, z0: -13.0, z1: 6.6, y: 6.4, renvoi: 2.0 },
+    deck:  { x: 5.0, z: 2.0, zc: 4.2, y: 0.5 },
+    cam: { zoom:0.55, cibleY:2.9, cibleZ:1.5 },
+    trusses: [],
+    buildProps() { _propsGrp.add(_makeSalleReception()); }
+  },
   sapin_noel: {
     screen: null,
     // Sapin de 6,6 m au centre : caméras rapprochées, visée à mi-hauteur.
@@ -5088,7 +5448,14 @@ window.setScenePreset = function(name) {
                  + `scène nue. À déclarer si ce décor doit dessiner des trusses.`);
   }
   _propsGrp.clear();
-  _deck = preset.deck || null;
+  _deck  = preset.deck  || null;
+  _salle = preset.salle || null;
+  // Une salle a son propre sol : grille et voile du plateau passent dessous.
+  gridHelper.position.y = _salle ? -0.10 : 0.008;
+  floorTint.position.y  = _salle ? -0.05 : 0.004;
+  floorReflector.position.y = _salle ? -0.15 : 0.0;
+  window.setRoomAmbience(_ambDemandee);          // course propre aux salles claires
+  if (_lastScene) window.updateScene(_lastScene);   // impacts recalculés dans ce décor
   buildTrusses(preset.trusses);
   preset.buildProps();
   // L'écran suit le décor : chaque scène sait où le sien tombe (fond de scène

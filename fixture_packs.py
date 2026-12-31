@@ -473,6 +473,8 @@ class FixturePackDownloadDialog(QDialog):
         self._worker.all_done.connect(self._thread.quit)
         self._worker.error.connect(self._thread.quit)
 
+        from nettoyage_memoire import garder_fil
+        garder_fil(self._thread, self._worker)
         self._thread.start()
 
     # ── Slots de progression ────────────────────────────────────────────────

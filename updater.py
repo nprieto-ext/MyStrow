@@ -1027,6 +1027,8 @@ def _quitter_pour_installer(parent):
     filet = threading.Timer(8.0, lambda: os._exit(0))
     filet.daemon = True
     filet.start()
+    import crash_report
+    crash_report.fin_normale()      # sortie voulue, même si le filet doit forcer
 
     app.closeAllWindows()
     app.quit()

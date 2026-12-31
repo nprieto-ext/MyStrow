@@ -891,67 +891,68 @@ def export_patch_pdf(path, projectors, profile_of, show_name=""):
     writer.setCreator(f"{APP_NAME} {VERSION}")
 
     painter = QPainter(writer)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setRenderHint(QPainter.TextAntialiasing)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
 
-    W = float(painter.viewport().width())
-    H = float(painter.viewport().height())
+        W = float(painter.viewport().width())
+        H = float(painter.viewport().height())
 
-    date = datetime.datetime.now().strftime("%d/%m/%Y")
-    uni_txt = (tr("pe3_052") + ", ".join(str(u + 1) for u in universes)) if universes else "-"
-    subtitle = tr("pe3_054", n=len(rows), n1=len(ch_rows), uni_txt=uni_txt, date=date)
-    title = tr("pe3_055") + (f" - {show_name}" if show_name else "")
+        date = datetime.datetime.now().strftime("%d/%m/%Y")
+        uni_txt = (tr("pe3_052") + ", ".join(str(u + 1) for u in universes)) if universes else "-"
+        subtitle = tr("pe3_054", n=len(rows), n1=len(ch_rows), uni_txt=uni_txt, date=date)
+        title = tr("pe3_055") + (f" - {show_name}" if show_name else "")
 
-    # Pagination : 1 (plan) + pages de tableau + 1 si des adresses se marchent
-    # dessus (page de conflits).
-    per_page = _rows_per_page(H)
-    n_table_pages = max(1, math.ceil(len(rows) / per_page))
-    total_pages = 1 + n_table_pages + (1 if conflicts else 0)
+        # Pagination : 1 (plan) + pages de tableau + 1 si des adresses se marchent
+        # dessus (page de conflits).
+        per_page = _rows_per_page(H)
+        n_table_pages = max(1, math.ceil(len(rows) / per_page))
+        total_pages = 1 + n_table_pages + (1 if conflicts else 0)
 
-    # ── Page 1 : le plan ─────────────────────────────────────────────────
-    _header(painter, W, title, subtitle)
-    _draw_plan(painter, W, H, rows, projectors, multi_universe)
-    _footer(painter, W, H, 1, total_pages)
+        # ── Page 1 : le plan ─────────────────────────────────────────────────
+        _header(painter, W, title, subtitle)
+        _draw_plan(painter, W, H, rows, projectors, multi_universe)
+        _footer(painter, W, H, 1, total_pages)
 
-    # ── Pages suivantes : le tableau ─────────────────────────────────────
-    rest = rows
-    page = 2
-    while rest:
-        writer.newPage()
-        _header(painter, W, "PATCH DMX" + (f" - {show_name}" if show_name else ""),
-                subtitle)
-        rest = _draw_table_page(painter, W, H, rest, _TABLE_Y0)
-        _footer(painter, W, H, page, total_pages)
-        page += 1
+        # ── Pages suivantes : le tableau ─────────────────────────────────────
+        rest = rows
+        page = 2
+        while rest:
+            writer.newPage()
+            _header(painter, W, "PATCH DMX" + (f" - {show_name}" if show_name else ""),
+                    subtitle)
+            rest = _draw_table_page(painter, W, H, rest, _TABLE_Y0)
+            _footer(painter, W, H, page, total_pages)
+            page += 1
 
-    # ── Alerte chevauchements ────────────────────────────────────────────
-    if conflicts:
-        writer.newPage()
-        _header(painter, W, tr("pe3_061"), subtitle)
-        _pt(painter, 9, True)
-        lh = painter.fontMetrics().height()
-        y = 130.0
-        painter.setPen(QColor("#b03030"))
-        painter.drawText(QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter,
-                         tr("pe3_062", n=len(conflicts)))
-        y += lh * 1.4
-        _pt(painter, 8)
-        lh = painter.fontMetrics().height()
-        painter.setPen(_INK_SOFT)
-        painter.drawText(QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter,
-                         tr("pe3_063"))
-        y += lh * 2.0
-        painter.setPen(_INK)
-        step = lh * 1.25
-        for (uni, addr), names in sorted(conflicts.items()):
-            if y + step > H - 80:
-                painter.drawText(QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter, "   …")
-                break
-            painter.drawText(
-                QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter,
-                f"   {uni + 1}.{addr:03d}   →   " + "  /  ".join(sorted(set(names))))
-            y += step
-        _footer(painter, W, H, page, total_pages)
-
-    painter.end()
+        # ── Alerte chevauchements ────────────────────────────────────────────
+        if conflicts:
+            writer.newPage()
+            _header(painter, W, tr("pe3_061"), subtitle)
+            _pt(painter, 9, True)
+            lh = painter.fontMetrics().height()
+            y = 130.0
+            painter.setPen(QColor("#b03030"))
+            painter.drawText(QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter,
+                             tr("pe3_062", n=len(conflicts)))
+            y += lh * 1.4
+            _pt(painter, 8)
+            lh = painter.fontMetrics().height()
+            painter.setPen(_INK_SOFT)
+            painter.drawText(QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter,
+                             tr("pe3_063"))
+            y += lh * 2.0
+            painter.setPen(_INK)
+            step = lh * 1.25
+            for (uni, addr), names in sorted(conflicts.items()):
+                if y + step > H - 80:
+                    painter.drawText(QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter, "   …")
+                    break
+                painter.drawText(
+                    QRectF(0, y, W, lh), Qt.AlignLeft | Qt.AlignVCenter,
+                    f"   {uni + 1}.{addr:03d}   →   " + "  /  ".join(sorted(set(names))))
+                y += step
+            _footer(painter, W, H, page, total_pages)
+    finally:
+        painter.end()    # sinon une erreur ici tue l'appli plus tard
     return len(rows), len(conflicts)

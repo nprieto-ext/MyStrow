@@ -34,6 +34,7 @@ import time
 import re
 from pathlib import Path
 
+import audio_calcul
 from i18n import tr, tr_name
 
 
@@ -4138,28 +4139,12 @@ class LightTrack(QWidget):
                 n_channels = wav_file.getnchannels()
                 sampwidth = wav_file.getsampwidth()
                 framerate = wav_file.getframerate()
-                n_frames = wav_file.getnframes()
 
                 print(f"   WAV detecte: {n_channels}ch, {sampwidth*8}bit, {framerate}Hz")
-
-                frames = wav_file.readframes(n_frames)
-
-                if sampwidth == 1:
-                    dtype = 'B'
-                    audio_data = array.array(dtype, frames)
-                    audio_data = [x - 128 for x in audio_data]
-                elif sampwidth == 2:
-                    dtype = 'h'
-                    audio_data = array.array(dtype, frames)
-                else:
+                if sampwidth not in (1, 2):
                     return None
 
-                if n_channels == 2:
-                    audio_data = [abs(audio_data[i] + audio_data[i+1]) // 2 for i in range(0, len(audio_data), 2)]
-                else:
-                    audio_data = [abs(x) for x in audio_data]
-
-                return self._downsample_waveform(audio_data, max_samples)
+                return self._onde_en_fond(wav_file, max_samples, cancel_check)
 
         except wave.Error:
             print(f"   Pas un fichier WAV, tentative decodage...")
@@ -4182,6 +4167,20 @@ class LightTrack(QWidget):
             print(f"❌ Erreur generation forme d'onde: {e}")
             return None
 
+    def _onde_en_fond(self, wav_file, max_samples, cancel_check=None):
+        """Lit le WAV ouvert et calcule sa forme d'onde hors du thread graphique."""
+        def _calcul():
+            return audio_calcul.forme_onde(
+                wav_file.readframes(wav_file.getnframes()), wav_file.getsampwidth(),
+                wav_file.getnchannels(), max_samples)
+
+        waveform = audio_calcul.en_arriere_plan(_calcul, cancel_check)
+        if waveform is None:
+            return None         # annulé
+        print(f"✅ Forme d'onde generee: {len(waveform)} points")
+        self.waveform_data = waveform
+        return waveform
+
     def _decode_with_miniaudio(self, audio_path, max_samples, cancel_check=None):
         """Decode un fichier audio (MP3/FLAC/OGG/AAC...) via miniaudio ou subprocess"""
         # Essai 1 : miniaudio en direct dans un thread pour ne pas bloquer l'UI
@@ -4198,9 +4197,8 @@ class LightTrack(QWidget):
                         nchannels=1,
                         sample_rate=22050
                     )
-                    samples = array.array('h', decoded.samples)
-                    audio_data = [abs(s) for s in samples]
-                    result_holder[0] = self._downsample_waveform(audio_data, max_samples)
+                    result_holder[0] = audio_calcul.forme_onde(
+                        bytes(decoded.samples), 2, 1, max_samples)
                 except Exception as e:
                     error_holder[0] = e
 
@@ -4226,6 +4224,7 @@ class LightTrack(QWidget):
 
             if result_holder[0] is not None:
                 print(f"   miniaudio direct: {len(result_holder[0])} points")
+                self.waveform_data = result_holder[0]
                 return result_holder[0]
             if error_holder[0]:
                 print(f"   ⚠️ miniaudio direct echoue: {error_holder[0]}")
@@ -4404,11 +4403,7 @@ print(json.dumps(waveform))
                     print(f"   ⚠️ Format WAV inattendu: {sampwidth}bytes, {n_frames} frames")
                     return None
 
-                frames = wav_file.readframes(n_frames)
-                audio_data = array.array('h', frames)
-                audio_data = [abs(x) for x in audio_data]
-                print(f"   ✅ ffmpeg extraction: {len(audio_data)} samples")
-                return self._downsample_waveform(audio_data, max_samples)
+                return self._onde_en_fond(wav_file, max_samples, cancel_check)
 
         except FileNotFoundError:
             print("   ⚠️ ffmpeg non trouve dans le PATH")
@@ -4540,24 +4535,6 @@ print(json.dumps(waveform))
         except Exception as e:
             print(f"   QAudioDecoder exception: {e}")
             return None
-
-    def _downsample_waveform(self, audio_data, max_samples):
-        """Reduit les donnees audio en max_samples points normalises 0.0-1.0"""
-        step = max(1, len(audio_data) // max_samples)
-        waveform = []
-        for i in range(0, len(audio_data), step):
-            chunk = audio_data[i:i+step]
-            if chunk:
-                waveform.append(max(chunk))
-
-        if waveform:
-            max_val = max(waveform)
-            if max_val > 0:
-                waveform = [x / max_val for x in waveform]
-
-        print(f"✅ Forme d'onde generee: {len(waveform)} points")
-        self.waveform_data = waveform
-        return waveform
 
     def get_clip_at_pos(self, x, y):
         """Trouve le clip sous la position de la souris"""
@@ -7706,6 +7683,8 @@ print(json.dumps(waveform))
         `paint_rect` = zone à peindre (en coordonnées widget)."""
         if self.waveform_data:
             timeline_width_px = int(self.total_duration * self.pixels_per_ms)
+            if timeline_width_px <= 0:
+                return      # média sans durée : diviser par 0 en plein dessin tue l'appli
             pixels_per_sample = timeline_width_px / len(self.waveform_data) if self.waveform_data else 1
             y_center = self.height() // 2
 
@@ -7888,9 +7867,11 @@ print(json.dumps(waveform))
                     pm = QPixmap(ew, eh)
                     pm.fill(Qt.transparent)
                     cp = QPainter(pm)
-                    cp.translate(-er.x(), -er.y())   # dessiner en coords widget
-                    self._render_waveform(cp, er)
-                    cp.end()
+                    try:
+                        cp.translate(-er.x(), -er.y())   # dessiner en coords widget
+                        self._render_waveform(cp, er)
+                    finally:
+                        cp.end()    # image détruite en cours de dessin = plantage
                     self._wave_cache = pm
                     self._wave_cache_key = key
                 painter.drawPixmap(er.topLeft(), self._wave_cache)

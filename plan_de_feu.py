@@ -12,7 +12,7 @@ from core import (PRISM_ON_DMX, projector_selection_keys, ComboSansMolette, cw_s
                   rest_pantilt, mount_is_hung, pantilt_offset,
                   fixture_motor_only,
                   CW_DEFAULT_SLOTS, cw_slot_at as _cw_slot_at,
-                  color_wheel_display_color, fixture_projects_gobo,
+                  color_wheel_display_color, white_display_color, fixture_projects_gobo,
                   GOBO_SLOT_NAMES, GOBO_SLOT_ICONS, GOBO_SLOT_COUNT,
                   gobo_slot_index, gobo_slot_dmx, gobo_display_slot,
                   effect_channel_value,
@@ -167,8 +167,12 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col, rot_deg=0.0):
         path.closeSubpath()
         _fill_norm(path, col)
 
-    elif slot == 5:      # Gouttes
-        _fill_blobs(_GOBO_DROPS)
+    elif slot == 5:      # Nuee de points
+        # En flottants : arrondis au pixel, 37 points de 2 px font une bouillie.
+        path = QPainterPath()
+        for ux, uy, ur in _GOBO_POINTS:
+            path.addPath(_disc(ur, ux, uy))
+        _fill_norm(path, col)
 
     elif slot == 6:      # Trois cercles - disques pleins, comme la 3D
         path = QPainterPath()
@@ -273,14 +277,17 @@ def _draw_gobo_pattern(painter, slot, ox, oy, iw, ih, col, rot_deg=0.0):
     painter.restore()
 
 
-# Tables de pastilles partagees avec `_createGoboTexture` (memes valeurs).
-# Figees, jamais tirees au sort : un motif aleatoire changerait d'une session a
-# l'autre et le meme show ne se rejouerait pas a l'identique.
-_GOBO_DROPS = (
-    (-0.45, -0.44, 0.21), (0.26, -0.55, 0.13), (0.56, -0.12, 0.23),
-    (-0.63, 0.16, 0.15), (0.04, 0.10, 0.29), (-0.17, 0.63, 0.19),
-    (0.49, 0.54, 0.14), (-0.72, -0.14, 0.09), (0.22, -0.18, 0.08),
-)
+# Nuée de points : (x, y, rayon). Même formule que le slot 5 de
+# `_createGoboTexture` (plan_3d_web.html) - toucher à l'une oblige à l'autre.
+def _gobo_points():
+    pts = []
+    for k in range(37):
+        a, d = k * 2.399963, 0.90 * math.sqrt((k + 0.5) / 37)
+        pts.append((math.cos(a) * d, math.sin(a) * d, 0.060 + 0.032 * ((k * 7) % 5) / 4))
+    return tuple(pts)
+
+
+_GOBO_POINTS = _gobo_points()
 
 # Feuilles (ombres) : (x, y, demi-axe x, demi-axe y, rotation en radians) -
 # mêmes valeurs que le `case 7` de `_createGoboTexture`.
@@ -2922,7 +2929,8 @@ class FixtureCanvas(QWidget):
                 # plan 2D, et s'arrêter sur une de ces positions (dont 100 %)
                 # éteignait les fixtures à l'écran - sorties DMX et 3D correctes,
                 # elles ne passent pas par ici.
-                return QColor(color)
+                _blanc = white_display_color(proj, QColor(color))
+                return _blanc if _blanc is not None else QColor(color)
             return QColor("#1a1a1a")
         if proj.muted:
             return QColor("#1a1a1a")
@@ -2946,9 +2954,15 @@ class FixtureCanvas(QWidget):
             if int(_time.time() * freq * 2) % 2 == 1:
                 return QColor("#1a1a1a")  # phase éteinte
         # Gradateur incandescent : couleur ambre chaude proportionnelle au niveau
-        if getattr(proj, 'fixture_type', '') == 'Gradateur':
+        # (sauf si une teinte de blanc a été choisie dans le patch)
+        if (getattr(proj, 'fixture_type', '') == 'Gradateur'
+                and not getattr(proj, 'white_tint', '')):
             br = proj.level / 100.0
             return QColor(255, int(220 * br), int(100 * br))
+        # Projecteur blanc (blinder…) : du blanc, quelle que soit la couleur demandée.
+        _blanc = white_display_color(proj)
+        if _blanc is not None:
+            return _blanc
 
         # Lyre à roue de couleurs : la couleur affichée vient de la POSITION DE
         # LA ROUE, pas de base_color. Une roue est toujours sur un slot - elle
@@ -5248,6 +5262,8 @@ class PlanDeFeu(QFrame):
         if show_toolbar:
             toolbar = QHBoxLayout()
             toolbar.setContentsMargins(0, 0, 0, 0)
+            toolbar.setSpacing(2)      # s'ajoute aux addSpacing ci-dessous
+            self._toolbar = toolbar    # cf. toolbar_full_width()
 
             _PARAM_SS = (
                 "QPushButton { background: #1e1e1e; color: #aaa; border: 1px solid #3a3a3a; "
@@ -5427,6 +5443,25 @@ class PlanDeFeu(QFrame):
         self.timer.start(50)
 
         self.refresh_target_btn()
+
+    def toolbar_full_width(self) -> int:
+        """Largeur qu'il faut quand TOUS les boutons sont là, 🎯 🎨 SYM compris.
+
+        Ces trois-là n'apparaissent qu'avec une sélection : la barre débordait
+        alors de la colonne et le bouton DMX, tout à droite, était coupé avec le
+        bord du plan (26/12/2026). La fenêtre principale en fait la largeur
+        minimale de la colonne, pour qu'elle ne saute pas à chaque sélection.
+        """
+        tb = getattr(self, '_toolbar', None)
+        if tb is None:
+            return 0
+        total = 0
+        for i in range(tb.count()):
+            it = tb.itemAt(i)
+            w = it.widget()
+            total += w.minimumWidth() if w is not None else it.minimumSize().width()
+        m = self.layout().contentsMargins()
+        return total + tb.spacing() * (tb.count() - 1) + m.left() + m.right()
 
     # ── Undo du plan 2D (Ctrl+Z) ─────────────────────────────────────────────
     #

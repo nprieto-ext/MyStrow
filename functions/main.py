@@ -7428,6 +7428,13 @@ def purge_journaux(event: scheduler_fn.ScheduledEvent) -> None:
     print(f"[Purge] {_run_purge_downloads()} téléchargement(s) de plus de 13 mois effacé(s)")
     print(f"[Purge] {_run_purge_assistant()} remontée(s) de l'assistant de plus de 12 mois effacée(s)")
     print(f"[Purge] {_run_purge_assistant(collection='fixture_requests')} demande(s) de fixture de plus de 12 mois effacée(s)")
+    print(f"[Purge] {_run_purge_assistant(collection='crash_reports')} rapport(s) de plantage de plus de 12 mois effacé(s)")
+
+
+# ── Plantages de l'appli : réception des rapports + bilan par mail (1er et 15) ──
+import crash_rapport_http  # noqa: E402
+
+crash_report, bilan_plantages = crash_rapport_http.creer(_get_db, _alert_admin)
 
 
 # ── MyStrow Light : surveillance du relais live.mystrow.fr ──────────────────────

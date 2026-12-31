@@ -353,7 +353,7 @@
     "Lyre Pendule Haché": "Head Chopped Pendulum", "Lyre Pendule Lent": "Head Slow Pendulum", "Lyre Cercle + Couleur": "Head Circle + Color",
     "Lyre Gobo Spin": "Head Gobo Spin", "Lyre Gobo + Cercle": "Head Gobo + Circle", "Ouvert": "Open",
     "Barre": "Bar", "Anneau": "Ring", "Logo MyStrow": "MyStrow logo",
-    "Étoile 4 branches": "4-point star", "Gouttes": "Droplets", "Trois cercles": "Three circles",
+    "Étoile 4 branches": "4-point star", "Gouttes": "Droplets", "Nuée de points": "Dot cluster", "Trois cercles": "Three circles",
     "Feuillage": "Foliage", "Trois palmes": "Three blades", "Vitrail": "Stained glass",
     "Spirale": "Spiral", "Six rayons": "Six rays", "Nuages": "Clouds",
     "Lyre Papillon": "Head Butterfly", "Lyre Éventail": "Head Fan", "Lyre Roue Couleurs": "Head Color Wheel",

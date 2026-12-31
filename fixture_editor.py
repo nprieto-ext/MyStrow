@@ -850,6 +850,8 @@ class FixtureEditorDialog(QDialog):
         self._pack_check_worker.found.connect(self._pack_check_thread.quit)
         self._pack_check_worker.no_update.connect(self._pack_check_thread.quit)
         self._pack_check_worker.error.connect(self._pack_check_thread.quit)
+        from nettoyage_memoire import garder_fil
+        garder_fil(self._pack_check_thread, self._pack_check_worker)
         self._pack_check_thread.start()
 
     def _on_packs_found(self, packs: list):

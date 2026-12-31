@@ -261,7 +261,7 @@ class BoitierDetector(QObject):
                 card.show_error(tr("bx_bad_email"))
                 return
             card.show_busy(tr("bx_activating"))
-            threading.Thread(target=lambda: card.done.emit(
+            threading.Thread(target=lambda: card.reponse.emit(
                 self._call_activate(serial, mail)), daemon=True).start()
             card._mail = mail
 
@@ -292,7 +292,7 @@ class BoitierDetector(QObject):
 
         card.activate.connect(on_activate)
         card.connect_dmx.connect(on_connect)
-        card.done.connect(on_done)
+        card.reponse.connect(on_done)
         card.exec()
 
         if card.dismissed:

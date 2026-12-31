@@ -2,13 +2,14 @@
 IA Lumiere - Analyse audio et generation de show lumineux reactif
 """
 import wave
-import array
 import math
 import os
 import subprocess
 import sys
 import tempfile
 import json
+
+import audio_calcul
 
 from PySide6.QtGui import QColor
 
@@ -115,29 +116,18 @@ class AudioColorAI:
 
         samples = self._read_audio(filepath)
 
-        if not samples and not self.energy_map:
+        vide = samples is None or len(samples) == 0
+        if vide and not self.energy_map:
             # Ni samples ni energy_map (tout a echoue)
             print("IA Lumiere: Analyse impossible, mode fallback")
             self._generate_fallback()
             self.analyzed = True
             return
 
-        if samples:
-            # Calculer l'energie par fenetre de 50ms
-            sample_rate = 22050
-            window_size = int(sample_rate * self.window_ms / 1000)
-
-            for i in range(0, len(samples), window_size):
-                chunk = samples[i:i + window_size]
-                if len(chunk) > 0:
-                    rms = math.sqrt(sum(s * s for s in chunk) / len(chunk))
-                    self.energy_map.append(rms)
-
-            # Normaliser
-            if self.energy_map:
-                max_e = max(self.energy_map)
-                if max_e > 0:
-                    self.energy_map = [e / max_e for e in self.energy_map]
+        if not vide:
+            # Energie par fenetre de 50ms
+            self.energy_map = audio_calcul.energie(
+                samples, int(22050 * self.window_ms / 1000))
 
         # Detecter les beats puis les sections
         self._detect_beats()
@@ -157,34 +147,9 @@ class AudioColorAI:
                 n_frames = wf.getnframes()
                 frames = wf.readframes(n_frames)
 
-                if sampwidth == 2:
-                    raw = array.array('h', frames)
-                elif sampwidth == 1:
-                    raw = array.array('B', frames)
-                    raw = array.array('h', [int((x - 128) * 256) for x in raw])
-                else:
+                if sampwidth not in (1, 2):
                     return None
-
-                # Mix mono
-                if n_channels == 2:
-                    mono = [(raw[i] + raw[i + 1]) / 2 for i in range(0, len(raw), 2)]
-                else:
-                    mono = [float(x) for x in raw]
-
-                # Resample vers 22050Hz si besoin
-                if framerate != 22050:
-                    ratio = framerate / 22050
-                    resampled = []
-                    pos = 0.0
-                    while int(pos) < len(mono):
-                        resampled.append(mono[int(pos)])
-                        pos += ratio
-                    mono = resampled
-
-                # Normaliser -1.0 a 1.0
-                max_val = max((abs(s) for s in mono), default=1)
-                if max_val > 0:
-                    mono = [s / max_val for s in mono]
+                mono = audio_calcul.mono_22050(frames, sampwidth, n_channels, framerate)
 
                 print(f"IA Lumiere: WAV lu ({len(mono)} samples)")
                 return mono
@@ -200,7 +165,7 @@ class AudioColorAI:
         # l'IA Lumière restait muette sur ces formats alors que le lecteur les
         # jouait normalement.
         samples = self._read_via_ffmpeg(filepath)
-        if samples:
+        if samples is not None:
             return samples
 
         # Essai 3 : miniaudio direct
@@ -212,9 +177,7 @@ class AudioColorAI:
                     nchannels=1,
                     sample_rate=22050
                 )
-                raw = array.array('h', decoded.samples)
-                max_val = max((abs(s) for s in raw), default=1)
-                samples = [s / max_val for s in raw] if max_val > 0 else [0.0] * len(raw)
+                samples = audio_calcul.mono_22050(bytes(decoded.samples), 2, 1, 22050)
                 print(f"IA Lumiere: miniaudio direct ({len(samples)} samples)")
                 return samples
             except Exception as e:
@@ -255,11 +218,9 @@ class AudioColorAI:
 
             with wave.open(temp_wav, 'rb') as wf:
                 frames = wf.readframes(wf.getnframes())
-            raw = array.array('h', frames)
-            if not raw:
+            if not frames:
                 return None
-            max_val = max((abs(s) for s in raw), default=1)
-            samples = [s / max_val for s in raw] if max_val > 0 else [0.0] * len(raw)
+            samples = audio_calcul.mono_22050(frames, 2, 1, 22050)
             print(f"IA Lumiere: ffmpeg ({len(samples)} samples)")
             return samples
         except Exception as e:
